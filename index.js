@@ -1,31 +1,41 @@
 'use strict';
 
 const {
-    Client,
-    GatewayIntentBits,
-    Partials,
-    AuditLogEvent,
-    ActivityType,
-    EmbedBuilder,
-    ActionRowBuilder,
-    ButtonBuilder,
-    ButtonStyle,
-    PermissionFlagsBits
+    Client, GatewayIntentBits, Partials, AuditLogEvent, ActivityType, ChannelType, MessageFlags,
+    SnowflakeUtil, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, PermissionFlagsBits
 } = require('discord.js');
+const http = require('node:http');
 
-const express = require('express');
+// ===== CONFIG =====
+const { DISCORD_TOKEN, PORT = 3000 } = process.env;
+const LOG_CHANNEL_ID = process.env.LOG_CHANNEL_ID || '1555046691890012191';
+
+const FB_PROXY_DOMAINS = ['facebed.seria.moe', 'facebed.com'];
+const IG_APP_ID = '936619743392459';
+const IG_DOC_ID = process.env.IG_DOC_ID || '25531498899829322';
+const CACHE_TTL = 10 * 60 * 1000;
+const UA = {
+    google: 'Googlebot/2.1 (+http://www.google.com/bot.html)',
+    chrome: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36',
+    discord: 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)'
+};
+
+// สแปม: ข้อความ @everyone + รูปภาพ ครบ 4 ข้อความใน 90 วินาที -> Timeout 10 นาที
+const SPAM_WINDOW_MS = 90 * 1000;
+const SPAM_THRESHOLD = 4;
+const SPAM_TIMEOUT_MS = 10 * 60 * 1000;
+const LOOKBACK_MS = 60 * 60 * 1000;
+const CLEAR_PERMISSIONS = [
+    PermissionFlagsBits.ViewChannel,
+    PermissionFlagsBits.ReadMessageHistory,
+    PermissionFlagsBits.ManageMessages
+];
 
 // ===== WEB SERVER (สำหรับ Render) =====
-const app = express();
-const PORT = process.env.PORT || 3000;
-
-app.get('/', (_req, res) => {
-    res.send('ระบบเก็บ Log 24 ชั่วโมงกำลังทำงาน!');
-});
-
-app.listen(PORT, () => {
-    console.log(`Server is running on port ${PORT}`);
-});
+http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('ระบบเก็บ Log 24 ชั่วโมงกำลังทำงาน!');
+}).listen(PORT, () => console.log(`Server is running on port ${PORT}`));
 
 // ===== DISCORD CLIENT =====
 const client = new Client({
@@ -39,630 +49,177 @@ const client = new Client({
     partials: [Partials.Channel, Partials.Message]
 });
 
-const LOG_CHANNEL_ID =
-    process.env.LOG_CHANNEL_ID || '1555046691890012191';
-
-// ===== SOCIAL EMBED CONFIG =====
-const IG_PROXY_DOMAIN = 'oginstagram.com';
-
-const FB_PROXY_DOMAINS = [
-    'facebed.seria.moe',
-    'facebed.com'
-];
-
-const CACHE_TTL = 10 * 60 * 1000;
-const IG_APP_ID = '936619743392459';
-const IG_DOC_ID =
-    process.env.IG_DOC_ID || '25531498899829322';
-
-const metadataCache = new Map();
-
-const INSTAGRAM_UA =
-    'Googlebot/2.1 (+http://www.google.com/bot.html)';
-
-const CHROME_UA =
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36';
-
-const DISCORD_BOT_UA =
-    'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)';
-
-// ===== VIRUS / SPAM PROTECTION CONFIG =====
-const VIRUS_WINDOW_MS = 90 * 1000;
-const VIRUS_THRESHOLD = 4;
-const VIRUS_TIMEOUT_MS = 10 * 60 * 1000;
-const VIRUS_DELETE_LOOKBACK_MS = 60 * 60 * 1000;
-
-const virusMessageWindows = new Map();
-const virusHandledUntil = new Map();
-const virusProcessing = new Set();
-const virusActionLocks = new Set();
-
-// ข้อความที่ระบบ Clear กำลังลบ จะถูก Log เองหลังลบสำเร็จ
-// ใช้ป้องกันไม่ให้ Message Delete Event สร้าง Log ซ้ำ
-const virusDeletedMessageIds = new Map();
-
-// ===== DATE / TIME =====
-function getDateStr() {
-    const dateString = new Intl.DateTimeFormat('en-GB', {
-        timeZone: 'Asia/Bangkok',
-        day: 'numeric',
-        month: 'numeric',
-        year: 'numeric'
-    }).format(new Date());
-
-    const [day, month, yearCE] = dateString.split('/');
-
-    return `${day}/${month}/${parseInt(yearCE, 10) + 543}`;
-}
-
-function getThaiDateTime(timestamp = Date.now()) {
-    return new Intl.DateTimeFormat('th-TH', {
-        timeZone: 'Asia/Bangkok',
-        day: '2-digit',
-        month: '2-digit',
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: false
-    }).format(new Date(timestamp));
-}
+// ===== HELPERS =====
+const thaiFormat = options => new Intl.DateTimeFormat('th-TH', { timeZone: 'Asia/Bangkok', ...options });
+const dateFormat = thaiFormat({ day: 'numeric', month: 'numeric', year: 'numeric' });
+const dateTimeFormat = thaiFormat({
+    day: '2-digit', month: '2-digit', year: 'numeric',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+});
 
 function limitText(text, max) {
-    if (
-        text === null ||
-        text === undefined ||
-        text === ''
-    ) {
-        return '';
-    }
-
-    const value = String(text);
-
-    return value.length <= max
-        ? value
-        : `${value.slice(0, max - 3)}...`;
+    const value = String(text ?? '');
+    return value.length <= max ? value : `${value.slice(0, max - 3)}...`;
 }
+
+// ข้อความที่ไม่แท็กใคร
+const silent = content => ({ content, allowedMentions: { parse: [] } });
+const send = (channel, content) => channel.send(silent(content)).catch(console.error);
 
 async function getLogChannel(guild) {
-    if (!guild) return null;
-
-    const channel =
-        guild.channels.cache.get(LOG_CHANNEL_ID) ||
+    const channel = guild.channels.cache.get(LOG_CHANNEL_ID) ??
         await guild.channels.fetch(LOG_CHANNEL_ID).catch(() => null);
-
-    if (
-        !channel ||
-        !channel.isTextBased?.() ||
-        typeof channel.send !== 'function'
-    ) {
-        return null;
-    }
-
-    return channel;
+    return channel?.isTextBased() && channel.send ? channel : null;
 }
 
-// ===== URL HELPERS =====
-function cleanUrl(url) {
-    return String(url).replace(/[),.!?;:'"]+$/g, '');
-}
+// ===== HTML / HTTP HELPERS =====
+const cleanUrl = url => url.replace(/[),.!?;:'"]+$/, '');
+const absoluteUrl = (url, base) => (url && URL.parse(url, base)?.href) || null;
 
-function getSocialType(url) {
-    try {
-        const hostname =
-            new URL(cleanUrl(url)).hostname.toLowerCase();
-
-        if ([
-            'instagram.com',
-            'www.instagram.com'
-        ].includes(hostname)) {
-            return 'instagram';
-        }
-
-        if ([
-            'facebook.com',
-            'www.facebook.com',
-            'm.facebook.com',
-            'fb.watch',
-            'www.fb.watch'
-        ].includes(hostname)) {
-            return 'facebook';
-        }
-
-        return null;
-    } catch {
-        return null;
-    }
-}
-
-function convertSocialUrl(originalUrl, facebookDomain = null) {
-    try {
-        const url = new URL(cleanUrl(originalUrl));
-        const hostname = url.hostname.toLowerCase();
-
-        if ([
-            'instagram.com',
-            'www.instagram.com'
-        ].includes(hostname)) {
-            return `https://${IG_PROXY_DOMAIN}${url.pathname}${url.search}${url.hash}`;
-        }
-
-        if ([
-            'facebook.com',
-            'www.facebook.com',
-            'm.facebook.com',
-            'fb.watch',
-            'www.fb.watch'
-        ].includes(hostname)) {
-            const domain = facebookDomain || FB_PROXY_DOMAINS[0];
-
-            return `https://${domain}${url.pathname}${url.search}${url.hash}`;
-        }
-
-        return null;
-    } catch {
-        return null;
-    }
-}
-
-// ===== HTML HELPERS =====
 function decodeHtml(text = '') {
-    return String(text)
-        .replace(/&#x([0-9a-fA-F]+);/g, (_match, hex) => {
-            const codePoint = parseInt(hex, 16);
-
-            try {
-                return String.fromCodePoint(codePoint);
-            } catch {
-                return _match;
-            }
-        })
-        .replace(/&#(\d+);/g, (_match, num) => {
-            const codePoint = parseInt(num, 10);
-
-            try {
-                return String.fromCodePoint(codePoint);
-            } catch {
-                return _match;
-            }
-        })
-        .replace(/&quot;/gi, '"')
-        .replace(/&#39;/gi, "'")
-        .replace(/&#x27;/gi, "'")
-        .replace(/&amp;/gi, '&')
-        .replace(/&lt;/gi, '<')
-        .replace(/&gt;/gi, '>');
+    const named = { quot: '"', amp: '&', lt: '<', gt: '>' };
+    return String(text).replace(/&(?:#x([\da-f]+)|#(\d+)|(quot|amp|lt|gt));/gi, (match, hex, dec, name) => {
+        if (name) return named[name.toLowerCase()];
+        const code = parseInt(hex ?? dec, hex ? 16 : 10);
+        return code <= 0x10FFFF ? String.fromCodePoint(code) : match;
+    });
 }
 
-function stripHtml(text = '') {
-    return decodeHtml(
-        String(text)
-            .replace(/<br\s*\/?>/gi, '\n')
-            .replace(/<\/p>/gi, '\n')
-            .replace(/<[^>]*>/g, '')
-            .replace(/\n{3,}/g, '\n\n')
-            .trim()
-    );
-}
+const stripHtml = (text = '') => decodeHtml(
+    String(text).replace(/<br\s*\/?>|<\/p>/gi, '\n').replace(/<[^>]*>/g, '').replace(/\n{3,}/g, '\n\n').trim()
+);
 
-function getMeta(html, name) {
-    const wanted = String(name).toLowerCase();
-    const tags = String(html).match(/<meta\b[^>]*>/gi) || [];
-
-    for (const tag of tags) {
-        const keyMatch = tag.match(
-            /\b(?:property|name)\s*=\s*["']([^"']+)["']/i
-        );
-
-        if (!keyMatch || keyMatch[1].toLowerCase() !== wanted) {
-            continue;
-        }
-
-        const contentMatch = tag.match(
-            /\bcontent\s*=\s*["']([^"']*)["']/i
-        );
-
-        if (contentMatch) {
-            return decodeHtml(contentMatch[1].trim());
+// คืนค่า meta ตัวแรกที่ไม่ว่าง ตามลำดับชื่อที่ให้มา
+function getMeta(html, ...names) {
+    const tags = html.match(/<meta\b[^>]*>/gi) ?? [];
+    for (const name of names) {
+        for (const tag of tags) {
+            if (tag.match(/\b(?:property|name)\s*=\s*["']([^"']+)["']/i)?.[1].toLowerCase() !== name) continue;
+            const content = tag.match(/\bcontent\s*=\s*(["'])(.*?)\1/is)?.[2].trim();
+            if (content) return decodeHtml(content);
         }
     }
-
     return null;
 }
 
-function absoluteUrl(url, baseUrl) {
-    if (!url) return null;
-
-    try {
-        return new URL(url, baseUrl).href;
-    } catch {
-        return null;
-    }
+function parseJson(text) {
+    try { return JSON.parse(text); } catch { return null; }
 }
 
-// ===== COUNT / STATS HELPERS =====
-function formatCount(value) {
-    if (
-        value === null ||
-        value === undefined ||
-        value === ''
-    ) {
-        return null;
-    }
-
-    if (typeof value === 'number') {
-        return value.toLocaleString('en-US');
-    }
-
-    const text = String(value).trim();
-
-    if (/^\d+$/.test(text)) {
-        return Number(text).toLocaleString('en-US');
-    }
-
-    return text;
-}
-
-function formatStats(likes, comments) {
-    const parts = [];
-
-    if (
-        likes !== null &&
-        likes !== undefined &&
-        likes !== ''
-    ) {
-        parts.push(`❤️ ${formatCount(likes)}`);
-    }
-
-    if (
-        comments !== null &&
-        comments !== undefined &&
-        comments !== ''
-    ) {
-        parts.push(`💬 ${formatCount(comments)}`);
-    }
-
-    return parts.join(' • ');
-}
-
-// ===== METADATA CACHE =====
-function getCache(key) {
-    const cached = metadataCache.get(key);
-
-    if (!cached) return null;
-
-    if (Date.now() - cached.timestamp > CACHE_TTL) {
-        metadataCache.delete(key);
-        return null;
-    }
-
-    return cached.data;
-}
-
-function setCache(key, data) {
-    metadataCache.set(key, {
-        timestamp: Date.now(),
-        data
-    });
-
-    if (metadataCache.size > 500) {
-        const oldestKey = metadataCache.keys().next().value;
-
-        if (oldestKey) {
-            metadataCache.delete(oldestKey);
-        }
-    }
-}
-
-// ===== JSON HELPER =====
-function extractBalancedJson(text, start) {
-    if (start < 0 || text[start] !== '{') {
-        return null;
-    }
-
+// ตัด object JSON ที่เริ่มตรงตำแหน่ง start ออกมา
+function extractJson(text, start) {
+    if (start < 0 || text[start] !== '{') return null;
     let depth = 0;
     let inString = false;
-
     for (let i = start; i < text.length; i++) {
         const char = text[i];
-
         if (inString) {
-            if (char === '\\') {
-                i++;
-            } else if (char === '"') {
-                inString = false;
-            }
-
-            continue;
-        }
-
-        if (char === '"') {
-            inString = true;
-        } else if (char === '{') {
-            depth++;
-        } else if (char === '}') {
-            depth--;
-
-            if (depth === 0) {
-                return text.slice(start, i + 1);
-            }
-        }
+            if (char === '\\') i++;
+            else if (char === '"') inString = false;
+        } else if (char === '"') inString = true;
+        else if (char === '{') depth++;
+        else if (char === '}' && --depth === 0) return text.slice(start, i + 1);
     }
-
     return null;
 }
 
-// ===== INSTAGRAM NORMALIZATION =====
-function normalizeInstagramMedia(node) {
-    if (!node || typeof node !== 'object') {
-        return null;
-    }
-
-    const user = node.user || node.owner || {};
-    const children = Array.isArray(node.carousel_media)
-        ? node.carousel_media
-        : null;
-
-    const first = children?.[0] || node;
-
-    const pickVideo = item =>
-        item?.video_versions?.[0]?.url || null;
-
-    const pickImage = item =>
-        item?.image_versions2?.candidates?.[0]?.url ||
-        item?.display_uri ||
-        item?.display_url ||
-        null;
-
-    return {
-        username: user.username || null,
-        fullName: user.full_name || null,
-        profilePicUrl: user.profile_pic_url || null,
-        verified: Boolean(user.is_verified),
-        caption: node.caption?.text || null,
-        likes:
-            node.like_count ??
-            node.edge_media_preview_like?.count ??
-            node.edge_liked_by?.count ??
-            null,
-        comments:
-            node.comment_count ??
-            node.edge_media_to_comment?.count ??
-            null,
-        views:
-            node.play_count ??
-            node.ig_play_count ??
-            node.video_view_count ??
-            node.video_play_count ??
-            null,
-        takenAt:
-            node.taken_at ??
-            node.taken_at_timestamp ??
-            null,
-        isVideo: Boolean(pickVideo(first)),
-        videoUrl: pickVideo(first),
-        imageUrl: pickImage(first),
-        width:
-            first.original_width ||
-            first.dimensions?.width ||
-            null,
-        height:
-            first.original_height ||
-            first.dimensions?.height ||
-            null,
-        itemCount: children?.length || 1,
-        children: children
-            ? children.map(item => ({
-                isVideo: Boolean(pickVideo(item)),
-                videoUrl: pickVideo(item),
-                imageUrl: pickImage(item)
-            }))
-            : null
-    };
-}
-
-function normalizeGraphqlMedia(node) {
-    if (!node || typeof node !== 'object') {
-        return null;
-    }
-
-    let item = node;
-    const children = node.edge_sidecar_to_children?.edges || null;
-
-    if (children?.length) {
-        item = children[0].node;
-    }
-
-    const captionEdges = node.edge_media_to_caption?.edges || [];
-
-    return {
-        username: node.owner?.username || null,
-        fullName: node.owner?.full_name || null,
-        profilePicUrl: node.owner?.profile_pic_url || null,
-        verified: Boolean(node.owner?.is_verified),
-        caption: captionEdges.length
-            ? captionEdges[0].node.text
-            : null,
-        likes:
-            node.edge_media_preview_like?.count ??
-            node.edge_liked_by?.count ??
-            null,
-        comments: node.edge_media_to_comment?.count ?? null,
-        views:
-            node.video_view_count ??
-            node.video_play_count ??
-            null,
-        takenAt: node.taken_at_timestamp || null,
-        isVideo: Boolean(item.is_video),
-        videoUrl: item.video_url || null,
-        imageUrl:
-            item.display_url ||
-            node.display_url ||
-            node.thumbnail_src ||
-            null,
-        width: item.dimensions?.width || null,
-        height: item.dimensions?.height || null,
-        itemCount: children?.length || 1,
-        children: children
-            ? children.map(edge => ({
-                isVideo: Boolean(edge.node.is_video),
-                videoUrl: edge.node.video_url || null,
-                imageUrl: edge.node.display_url || null
-            }))
-            : null
-    };
-}
-
-function parseInstagramOg(html, finalUrl) {
-    const title =
-        getMeta(html, 'og:title') ||
-        getMeta(html, 'twitter:title') ||
-        '';
-
-    const description =
-        getMeta(html, 'og:description') ||
-        getMeta(html, 'twitter:description') ||
-        '';
-
-    const image =
-        getMeta(html, 'og:image') ||
-        getMeta(html, 'twitter:image') ||
-        '';
-
-    const ogUrl = getMeta(html, 'og:url') || '';
-
-    let username = null;
-    let fullName = null;
-    let likes = null;
-    let comments = null;
-    let caption = null;
-
-    const authorMatch = title.match(/^(.+?)\s*\(@([^)]+)\)/);
-
-    if (authorMatch) {
-        fullName = authorMatch[1].trim();
-        username = authorMatch[2].trim();
-    } else {
-        const usernameMatch = ogUrl.match(
-            /instagram\.com\/([A-Za-z0-9_.]+)\/(?:p|reel|reels|tv)\//i
-        );
-
-        if (usernameMatch) {
-            username = usernameMatch[1];
+async function fetchText(url, options) {
+    try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(15000), ...options });
+        if (!response.ok) {
+            console.log(`ตอบ ${response.status}: ${url}`);
+            return null;
         }
+        return { body: await response.text(), url: response.url || url };
+    } catch (error) {
+        console.log(`Request ไม่สำเร็จ ${url}: ${error.message}`);
+        return null;
     }
+}
 
-    const decodedDescription = decodeHtml(description);
+// ===== INSTAGRAM =====
+function fromApiMedia(node) {
+    const user = node.user ?? node.owner ?? {};
+    const image = item =>
+        item?.image_versions2?.candidates?.[0]?.url || item?.display_uri || item?.display_url || null;
+    return {
+        username: user.username,
+        fullName: user.full_name,
+        profilePicUrl: user.profile_pic_url,
+        caption: node.caption?.text,
+        likes: node.like_count ?? node.edge_media_preview_like?.count ?? node.edge_liked_by?.count,
+        comments: node.comment_count ?? node.edge_media_to_comment?.count,
+        takenAt: node.taken_at ?? node.taken_at_timestamp,
+        images: node.carousel_media?.length ? node.carousel_media.map(image) : [image(node)]
+    };
+}
 
-    const statsMatch = decodedDescription.match(
-        /^([\d,.KM]+)\s+likes?,\s+([\d,.KM]+)\s+comments?/i
-    );
+function fromGraphql(node, owner = node.owner) {
+    const children = node.edge_sidecar_to_children?.edges;
+    const fallback = node.display_url || node.thumbnail_src || null;
+    return {
+        username: owner?.username,
+        fullName: owner?.full_name,
+        profilePicUrl: owner?.profile_pic_url,
+        caption: node.edge_media_to_caption?.edges?.[0]?.node.text,
+        likes: node.edge_media_preview_like?.count ?? node.edge_liked_by?.count,
+        comments: node.edge_media_to_comment?.count,
+        takenAt: node.taken_at_timestamp,
+        images: children?.length ? children.map(edge => edge.node.display_url || fallback) : [fallback]
+    };
+}
 
-    if (statsMatch) {
-        likes = statsMatch[1];
-        comments = statsMatch[2];
-    }
-
-    const captionMatch = decodedDescription.match(
-        /\bon\s+[A-Z][a-z]+\s+\d{1,2},\s+\d{4}:\s*["“](.*)["”]\s*$/s
-    );
-
-    if (captionMatch) {
-        caption = captionMatch[1].trim();
-    } else if (description && !statsMatch) {
-        caption = stripHtml(description);
-    }
-
+function fromOpenGraph(html, baseUrl) {
+    const title = getMeta(html, 'og:title', 'twitter:title') ?? '';
+    const description = getMeta(html, 'og:description', 'twitter:description') ?? '';
+    const image = getMeta(html, 'og:image', 'twitter:image');
+    const author = title.match(/^(.+?)\s*\(@([^)]+)\)/);
+    const username = author?.[2].trim() ??
+        getMeta(html, 'og:url')?.match(/instagram\.com\/([\w.]+)\/(?:p|reel|reels|tv)\//i)?.[1];
     if (!image && !username) return null;
+
+    const text = decodeHtml(description);
+    const stats = text.match(/^([\d,.KM]+)\s+likes?,\s+([\d,.KM]+)\s+comments?/i);
+    const quoted = text.match(/\bon\s+[A-Z][a-z]+\s+\d{1,2},\s+\d{4}:\s*["“](.*)["”]\s*$/s)?.[1].trim();
 
     return {
         username,
-        fullName,
-        profilePicUrl: null,
-        caption,
-        likes,
-        comments,
-        views: null,
-        takenAt: null,
-        isVideo: false,
-        videoUrl: null,
-        imageUrl: absoluteUrl(image, finalUrl),
-        width: null,
-        height: null,
-        itemCount: 1
+        fullName: author?.[1].trim(),
+        caption: quoted ?? (stats ? null : stripHtml(description)),
+        likes: stats?.[1],
+        comments: stats?.[2],
+        images: [absoluteUrl(image, baseUrl)]
     };
 }
 
-// ===== FETCH INSTAGRAM METADATA =====
-async function fetchInstagramGooglebot(code) {
-    try {
-        const url = `https://www.instagram.com/p/${code}/`;
-
-        const response = await fetch(url, {
-            headers: {
-                'User-Agent': INSTAGRAM_UA,
-                'Accept-Language': 'en-US,en;q=0.9'
-            },
-            redirect: 'follow',
-            signal: AbortSignal.timeout(15000)
-        });
-
-        if (!response.ok) return null;
-
-        const html = await response.text();
-        const finalUrl = response.url || url;
-
-        let media = null;
-        const index = html.indexOf('"xig_polaris_media":');
-
-        if (index !== -1) {
-            const start = html.indexOf('{', index);
-            const raw = extractBalancedJson(html, start);
-
-            if (raw) {
-                try {
-                    const parsed = JSON.parse(raw);
-
-                    const node =
-                        parsed.if_not_gated_logged_out ||
-                        (parsed.media_type ? parsed : null);
-
-                    if (node) {
-                        media = normalizeInstagramMedia(node);
-                    }
-                } catch (error) {
-                    console.log(
-                        `อ่าน xig_polaris_media ไม่สำเร็จ: ${error.message}`
-                    );
-                }
-            }
-        }
-
-        return {
-            media,
-            og: parseInstagramOg(html, finalUrl)
-        };
-    } catch (error) {
-        console.log(
-            `Instagram Googlebot request ไม่สำเร็จ: ${error.message}`
-        );
-
-        return null;
-    }
+function fromPolaris(html) {
+    const start = html.indexOf('"xig_polaris_media":');
+    if (start < 0) return null;
+    const data = parseJson(extractJson(html, html.indexOf('{', start)));
+    const node = data?.if_not_gated_logged_out || (data?.media_type && data);
+    return node ? fromApiMedia(node) : null;
 }
 
-async function fetchInstagramGraphql(code) {
-    try {
-        const body = new URLSearchParams({
-            av: '0',
-            __d: 'www',
-            __user: '0',
-            __a: '1',
-            __comet_req: '7',
-            lsd: 'AVqbxe3J_YA',
+async function fromGraphqlApi(code) {
+    const csrf = 'A'.repeat(30);
+    const page = await fetchText('https://www.instagram.com/graphql/query/', {
+        method: 'POST',
+        headers: {
+            'User-Agent': UA.chrome,
+            'Accept': '*/*',
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Cookie': `csrftoken=${csrf}`,
+            'X-CSRFToken': csrf,
+            'X-IG-App-ID': IG_APP_ID,
+            'X-Asbd-Id': '129477',
+            'X-Fb-Friendly-Name': 'PolarisPostActionLoadPostQueryQuery',
+            'Origin': 'https://www.instagram.com',
+            'Referer': `https://www.instagram.com/p/${code}/`
+        },
+        body: new URLSearchParams({
+            av: '0', __d: 'www', __user: '0', __a: '1', __comet_req: '7', lsd: 'AVqbxe3J_YA',
             fb_api_caller_class: 'RelayModern',
-            fb_api_req_friendly_name:
-                'PolarisPostActionLoadPostQueryQuery',
+            fb_api_req_friendly_name: 'PolarisPostActionLoadPostQueryQuery',
             variables: JSON.stringify({
                 shortcode: code,
                 fetch_comment_count: 40,
@@ -677,713 +234,289 @@ async function fetchInstagramGraphql(code) {
             }),
             server_timestamps: 'true',
             doc_id: IG_DOC_ID
-        });
-
-        const response = await fetch(
-            'https://www.instagram.com/graphql/query/',
-            {
-                method: 'POST',
-                headers: {
-                    'User-Agent': CHROME_UA,
-                    'Accept': '*/*',
-                    'Content-Type':
-                        'application/x-www-form-urlencoded',
-                    'Cookie':
-                        'csrftoken=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
-                    'X-CSRFToken':
-                        'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
-                    'X-IG-App-ID': IG_APP_ID,
-                    'X-Asbd-Id': '129477',
-                    'X-Fb-Friendly-Name':
-                        'PolarisPostActionLoadPostQueryQuery',
-                    'Origin': 'https://www.instagram.com',
-                    'Referer':
-                        `https://www.instagram.com/p/${code}/`
-                },
-                body: body.toString(),
-                signal: AbortSignal.timeout(15000)
-            }
-        );
-
-        if (!response.ok) return null;
-
-        const data = await response.json().catch(() => null);
-
-        const node =
-            data?.data?.xdt_shortcode_media ||
-            data?.data?.shortcode_media;
-
-        return node ? normalizeGraphqlMedia(node) : null;
-    } catch (error) {
-        console.log(
-            `Instagram GraphQL ไม่สำเร็จ: ${error.message}`
-        );
-
-        return null;
-    }
+        }).toString()
+    });
+    const data = parseJson(page?.body)?.data;
+    const node = data?.xdt_shortcode_media || data?.shortcode_media;
+    return node ? fromGraphql(node) : null;
 }
 
-async function fetchInstagramProfileFeed(username, code) {
-    try {
-        const response = await fetch(
-            `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
-            {
-                headers: {
-                    'User-Agent': CHROME_UA,
-                    'X-IG-App-ID': IG_APP_ID
-                },
-                signal: AbortSignal.timeout(15000)
-            }
-        );
-
-        if (!response.ok) return null;
-
-        const data = await response.json().catch(() => null);
-        const user = data?.data?.user;
-        const edges = user?.edge_owner_to_timeline_media?.edges;
-
-        if (!edges) return null;
-
-        const edge = edges.find(
-            item => item?.node?.shortcode === code
-        );
-
-        if (!edge?.node) return null;
-
-        return normalizeGraphqlMedia({
-            ...edge.node,
-            owner: {
-                username,
-                full_name: user.full_name,
-                is_verified: user.is_verified,
-                profile_pic_url: user.profile_pic_url
-            }
-        });
-    } catch (error) {
-        console.log(
-            `Instagram profile feed ไม่สำเร็จ: ${error.message}`
-        );
-
-        return null;
-    }
+async function fromProfileFeed(username, code) {
+    const page = await fetchText(
+        `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
+        { headers: { 'User-Agent': UA.chrome, 'X-IG-App-ID': IG_APP_ID } }
+    );
+    const user = parseJson(page?.body)?.data?.user;
+    const node = user?.edge_owner_to_timeline_media?.edges?.find(edge => edge?.node?.shortcode === code)?.node;
+    return node ? fromGraphql(node, { ...user, username }) : null;
 }
 
-async function fetchInstagramEmbedPage(code) {
-    try {
-        const url =
-            `https://www.instagram.com/p/${code}/embed/captioned/`;
+async function fromEmbedPage(code) {
+    const page = await fetchText(`https://www.instagram.com/p/${code}/embed/captioned/`, {
+        headers: { 'User-Agent': UA.chrome, 'Accept-Language': 'en-US,en;q=0.9' }
+    });
+    if (!page) return null;
+    const html = page.body;
 
-        const response = await fetch(url, {
+    // gql_data อยู่ใน string ที่ถูก escape ไว้ ต้องถอด escape ก่อนแล้วจึงตัด JSON
+    const start = html.indexOf('\\"gql_data\\"');
+    if (start >= 0) {
+        const escaped = html.slice(html.indexOf('{', start)).match(/^[^"\\]*(?:\\.[^"\\]*)*/s)[0];
+        const json = parseJson(`"${escaped}"`);
+        const data = json && parseJson(extractJson(json, 0));
+        const node = data?.shortcode_media || data?.xdt_shortcode_media;
+        if (node) return fromGraphql(node);
+    }
+
+    const image = html.match(/class="EmbeddedMediaImage"[^>]*src="([^"]+)"/i)?.[1];
+    if (!image) return null;
+    return {
+        username: html.match(/class="UsernameText"[^>]*>([^<]+)</i)?.[1].trim(),
+        images: [decodeHtml(image)]
+    };
+}
+
+async function fetchInstagram(url) {
+    const { pathname, search, searchParams } = new URL(url);
+    let code = pathname.match(/\/(?:[^/]+\/)?(?:p|reel|reels|tv)\/([\w-]+)/i)?.[1];
+
+    if (!code && pathname.startsWith('/share/')) {
+        const response = await fetch(`https://www.instagram.com${pathname}${search}`, {
+            headers: { 'User-Agent': UA.chrome },
+            redirect: 'manual',
+            signal: AbortSignal.timeout(10000)
+        }).catch(() => null);
+        const location = response?.headers.get('location');
+        code = location && URL.parse(location, 'https://www.instagram.com')
+            ?.pathname.match(/\/(?:p|reel|reels|tv)\/([\w-]+)/i)?.[1];
+    }
+    if (!code) return null;
+
+    const page = await fetchText(`https://www.instagram.com/p/${code}/`, {
+        headers: { 'User-Agent': UA.google, 'Accept-Language': 'en-US,en;q=0.9' }
+    });
+    const og = page && fromOpenGraph(page.body, page.url);
+
+    // ลองทีละแหล่ง ได้ข้อมูลแล้วหยุดทันที
+    const media = (page && fromPolaris(page.body))
+        || await fromGraphqlApi(code)
+        || (og?.username && await fromProfileFeed(og.username, code))
+        || await fromEmbedPage(code)
+        || (og?.images[0] && og);
+    if (!media) return null;
+
+    for (const key of ['username', 'fullName', 'caption']) media[key] ||= og?.[key];
+    media.likes ??= og?.likes;
+    media.comments ??= og?.comments;
+
+    const index = Math.max(1, parseInt(searchParams.get('img_index'), 10) || 1);
+    const { images, ...data } = media;
+    return {
+        ...data,
+        type: 'instagram',
+        imageUrl: images[Math.min(index, images.length) - 1] || images[0] || og?.images[0]
+    };
+}
+
+// ===== FACEBOOK =====
+async function fetchFacebook(url) {
+    const { pathname, search, hash } = new URL(url);
+    let fallback = null;
+
+    for (const domain of FB_PROXY_DOMAINS) {
+        const page = await fetchText(`https://${domain}${pathname}${search}${hash}`, {
             headers: {
-                'User-Agent': CHROME_UA,
+                'User-Agent': UA.discord,
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
                 'Accept-Language': 'en-US,en;q=0.9'
-            },
-            redirect: 'follow',
-            signal: AbortSignal.timeout(15000)
+            }
         });
+        if (!page) continue;
 
-        if (!response.ok) return null;
-
-        const html = await response.text();
-        const gqlIndex = html.indexOf('\\"gql_data\\"');
-
-        if (gqlIndex !== -1) {
-            const raw = extractBalancedJson(
-                html,
-                html.indexOf('{', gqlIndex)
-            );
-
-            if (raw) {
-                try {
-                    const decoded = JSON.parse(
-                        JSON.parse(`"${raw}"`)
-                    );
-
-                    const node =
-                        decoded?.shortcode_media ||
-                        decoded?.xdt_shortcode_media;
-
-                    if (node) {
-                        return normalizeGraphqlMedia(node);
-                    }
-                } catch (error) {
-                    console.log(
-                        `อ่าน Instagram embed JSON ไม่สำเร็จ: ${error.message}`
-                    );
-                }
-            }
-        }
-
-        const imageMatch = html.match(
-            /class="EmbeddedMediaImage"[^>]*src="([^"]+)"/i
-        );
-
-        const usernameMatch = html.match(
-            /class="UsernameText"[^>]*>([^<]+)</i
-        );
-
-        if (imageMatch) {
-            return {
-                username: usernameMatch?.[1]?.trim() || null,
-                fullName: null,
-                profilePicUrl: null,
-                caption: null,
-                likes: null,
-                comments: null,
-                views: null,
-                takenAt: null,
-                isVideo: false,
-                videoUrl: null,
-                imageUrl: decodeHtml(imageMatch[1]),
-                width: null,
-                height: null,
-                itemCount: 1
-            };
-        }
-
-        return null;
-    } catch (error) {
-        console.log(
-            `Instagram embed page ไม่สำเร็จ: ${error.message}`
-        );
-
-        return null;
-    }
-}
-
-async function fetchInstagramMetadata(originalUrl) {
-    const cleanedUrl = cleanUrl(originalUrl);
-    const cached = getCache(cleanedUrl);
-
-    if (cached) return cached;
-
-    try {
-        const original = new URL(cleanedUrl);
-        let code = null;
-        const path = original.pathname;
-
-        const postMatch = path.match(
-            /\/(?:[^/]+\/)?(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i
-        );
-
-        if (postMatch) code = postMatch[1];
-
-        if (!code && path.startsWith('/share/')) {
-            try {
-                const shareResponse = await fetch(
-                    `https://www.instagram.com${path}${original.search}`,
-                    {
-                        headers: { 'User-Agent': CHROME_UA },
-                        redirect: 'manual',
-                        signal: AbortSignal.timeout(10000)
-                    }
-                );
-
-                const location =
-                    shareResponse.headers.get('location');
-
-                if (location) {
-                    const resolved = new URL(
-                        location,
-                        'https://www.instagram.com'
-                    );
-
-                    const match = resolved.pathname.match(
-                        /\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i
-                    );
-
-                    if (match) code = match[1];
-                }
-            } catch (error) {
-                console.log(
-                    `Instagram share link resolve ไม่สำเร็จ: ${error.message}`
-                );
-            }
-        }
-
-        if (!code) return null;
-
-        const googlebotResult =
-            await fetchInstagramGooglebot(code);
-
-        let media = googlebotResult?.media || null;
-        const og = googlebotResult?.og || null;
-
-        if (!media) {
-            media = await fetchInstagramGraphql(code);
-        }
-
-        if (!media && og?.username) {
-            media = await fetchInstagramProfileFeed(
-                og.username,
-                code
-            );
-        }
-
-        if (!media) {
-            media = await fetchInstagramEmbedPage(code);
-        }
-
-        if (!media && og?.imageUrl) {
-            media = og;
-        }
-
-        if (!media) return null;
-
-        if (og) {
-            if (!media.username) media.username = og.username;
-            if (!media.fullName) media.fullName = og.fullName;
-            if (!media.caption) media.caption = og.caption;
-            if (media.likes == null) media.likes = og.likes;
-            if (media.comments == null) media.comments = og.comments;
-            if (!media.imageUrl) media.imageUrl = og.imageUrl;
-        }
-
-        const imgIndex = Math.max(
-            1,
-            parseInt(
-                original.searchParams.get('img_index') || '1',
-                10
-            ) || 1
-        );
-
-        let selectedImage = media.imageUrl;
-        let selectedVideo = media.videoUrl;
-        let selectedIsVideo = media.isVideo;
-
-        if (
-            Array.isArray(media.children) &&
-            media.children.length > 0
-        ) {
-            const selected = media.children[
-                Math.min(imgIndex - 1, media.children.length - 1)
-            ];
-
-            if (selected) {
-                selectedImage = selected.imageUrl || selectedImage;
-                selectedVideo = selected.videoUrl || selectedVideo;
-                selectedIsVideo = Boolean(selected.isVideo);
-            }
-        }
-
+        // og:site_name: บรรทัดที่ 3 เป็นต้นไปคือยอด ❤️ 💬
+        const stats = (getMeta(page.body, 'og:site_name') ?? '')
+            .split('\n').map(line => line.trim()).filter(Boolean).slice(2).join(' ');
         const result = {
-            type: 'instagram',
-            originalUrl: cleanedUrl,
-            username: media.username,
-            fullName: media.fullName,
-            profilePicUrl: media.profilePicUrl,
-            caption: media.caption,
-            likes: media.likes,
-            comments: media.comments,
-            views: media.views,
-            takenAt: media.takenAt,
-            imageUrl: selectedImage,
-            videoUrl: selectedVideo,
-            isVideo: selectedIsVideo,
-            itemCount: media.itemCount || 1
+            type: 'facebook',
+            fullName: stripHtml(getMeta(page.body, 'og:title', 'twitter:title') ?? ''),
+            caption: stripHtml(getMeta(page.body, 'og:description', 'twitter:description') ?? ''),
+            likes: stats.match(/(?:❤️|♥️)\s*([\d.,KM]+)/i)?.[1],
+            comments: stats.match(/💬\s*([\d.,KM]+)/i)?.[1],
+            imageUrl: absoluteUrl(getMeta(page.body, 'og:image', 'og:image:url', 'twitter:image'), page.url)
         };
 
-        setCache(cleanedUrl, result);
-
-        return result;
-    } catch (error) {
-        console.log(
-            `Instagram metadata error: ${error.message}`
-        );
-
-        return null;
+        if (result.imageUrl) return result;
+        if (result.fullName || result.caption) fallback ??= result;
     }
+    return fallback;
 }
 
-// ===== FACEBOOK METADATA =====
-async function fetchFacebookMetadata(originalUrl) {
-    const cleanedUrl = cleanUrl(originalUrl);
-    const cached = getCache(cleanedUrl);
+// ===== SOCIAL CACHE & EMBED =====
+const socialCache = new Map();
 
-    if (cached) return cached;
-
-    try {
-        let bestResult = null;
-
-        for (const proxyDomain of FB_PROXY_DOMAINS) {
-            const proxyUrl = convertSocialUrl(
-                cleanedUrl,
-                proxyDomain
-            );
-
-            if (!proxyUrl) continue;
-
-            try {
-                console.log(`🔎 Facebook proxy: ${proxyDomain}`);
-
-                const response = await fetch(proxyUrl, {
-                    headers: {
-                        'User-Agent': DISCORD_BOT_UA,
-                        'Accept':
-                            'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-                        'Accept-Language': 'en-US,en;q=0.9'
-                    },
-                    redirect: 'follow',
-                    signal: AbortSignal.timeout(15000)
-                });
-
-                if (!response.ok) {
-                    console.log(
-                        `Facebook proxy ${proxyDomain} ตอบ ${response.status}: ${proxyUrl}`
-                    );
-
-                    continue;
-                }
-
-                const html = await response.text();
-                const finalUrl = response.url || proxyUrl;
-
-                const author =
-                    getMeta(html, 'og:title') ||
-                    getMeta(html, 'twitter:title') ||
-                    '';
-
-                const captionText =
-                    getMeta(html, 'og:description') ||
-                    getMeta(html, 'twitter:description') ||
-                    '';
-
-                const image =
-                    getMeta(html, 'og:image') ||
-                    getMeta(html, 'og:image:url') ||
-                    getMeta(html, 'twitter:image') ||
-                    '';
-
-                const siteName =
-                    getMeta(html, 'og:site_name') || '';
-
-                let likes = null;
-                let comments = null;
-                let dateText = null;
-
-                const siteParts = siteName
-                    .split('\n')
-                    .map(item => decodeHtml(item).trim())
-                    .filter(Boolean);
-
-                if (siteParts.length >= 2) {
-                    dateText = siteParts[1];
-                }
-
-                const statsText = siteParts.slice(2).join(' ');
-
-                const likesMatch = statsText.match(
-                    /(?:❤️|♥️)\s*([\d.,KM]+)/i
-                );
-
-                const commentsMatch = statsText.match(
-                    /💬\s*([\d.,KM]+)/i
-                );
-
-                if (likesMatch) likes = likesMatch[1];
-                if (commentsMatch) comments = commentsMatch[1];
-
-                const video =
-                    getMeta(html, 'og:video') ||
-                    getMeta(html, 'twitter:player:stream') ||
-                    null;
-
-                const result = {
-                    type: 'facebook',
-                    originalUrl: cleanedUrl,
-                    fullName: stripHtml(author),
-                    username: null,
-                    profilePicUrl: null,
-                    caption: stripHtml(captionText),
-                    likes,
-                    comments,
-                    dateText,
-                    imageUrl: absoluteUrl(image, finalUrl),
-                    videoUrl: video,
-                    isVideo: Boolean(video)
-                };
-
-                if (
-                    !result.fullName &&
-                    !result.caption &&
-                    !result.imageUrl
-                ) {
-                    console.log(
-                        `⚠️ Facebook proxy ${proxyDomain} ไม่มีข้อมูลที่ใช้ได้`
-                    );
-
-                    continue;
-                }
-
-                if (result.imageUrl) {
-                    setCache(cleanedUrl, result);
-
-                    console.log(
-                        `✅ Facebook image source: ${proxyDomain}`
-                    );
-
-                    return result;
-                }
-
-                bestResult ??= result;
-            } catch (error) {
-                console.log(
-                    `Facebook proxy ${proxyDomain} ไม่สำเร็จ: ${error.message}`
-                );
-            }
-        }
-
-        if (bestResult) {
-            setCache(cleanedUrl, bestResult);
-
-            console.log(
-                '⚠️ Facebook metadata ได้ แต่ไม่มี image URL'
-            );
-
-            return bestResult;
-        }
-
-        return null;
-    } catch (error) {
-        console.log(
-            `Facebook metadata error: ${error.message}`
-        );
-
-        return null;
+// เก็บ Promise ไว้เลย ลิงก์เดียวกันที่ส่งมาพร้อมกันจะดึงข้อมูลครั้งเดียว
+function getSocialData(url) {
+    if (!socialCache.has(url)) {
+        const load = new URL(url).hostname.endsWith('instagram.com') ? fetchInstagram : fetchFacebook;
+        socialCache.set(url, load(url)
+            .catch(error => console.log(`Metadata error: ${error.message}`))
+            .then(data => {
+                setTimeout(() => socialCache.delete(url), data ? CACHE_TTL : 0).unref();
+                return data && { ...data, originalUrl: url };
+            }));
     }
+    return socialCache.get(url);
 }
 
-// ===== SOCIAL METADATA & EMBED =====
-async function fetchSocialMetadata(originalUrl) {
-    const type = getSocialType(originalUrl);
+function buildEmbed(data) {
+    const { type, originalUrl, username, fullName, profilePicUrl, imageUrl, takenAt } = data;
+    const isInstagram = type === 'instagram';
+    const service = isInstagram ? 'Instagram' : 'Facebook';
+    const owner = username && fullName
+        ? `${fullName} (@${username.replace(/^@/, '')})`
+        : fullName || username || service;
 
-    if (type === 'instagram') {
-        return fetchInstagramMetadata(originalUrl);
-    }
-
-    if (type === 'facebook') {
-        return fetchFacebookMetadata(originalUrl);
-    }
-
-    return null;
-}
-
-function buildSocialEmbed(data) {
-    const isInstagram = data.type === 'instagram';
-    const serviceName = isInstagram ? 'Instagram' : 'Facebook';
-    const color = isInstagram ? 0xE1306C : 0x1877F2;
-
-    const ownerName =
-        data.fullName ||
-        data.username ||
-        serviceName;
-
-    const ownerLine =
-        data.username && data.fullName
-            ? `${data.fullName} (@${data.username.replace(/^@/, '')})`
-            : ownerName;
-
-    const stats = formatStats(data.likes, data.comments);
-    const caption = limitText(stripHtml(data.caption || ''), 150);
-
-    let description = '';
-
-    if (stats) {
-        description += `${stats}\n\n`;
-    }
-
-    if (caption) {
-        description += caption;
-    }
+    const stats = [['❤️', data.likes], ['💬', data.comments]]
+        .filter(([, value]) => value != null && value !== '')
+        .map(([icon, value]) => `${icon} ${/^\d+$/.test(value) ? Number(value).toLocaleString('en-US') : value}`)
+        .join(' • ');
+    const description = [stats, limitText(stripHtml(data.caption ?? ''), 150)].filter(Boolean).join('\n\n');
 
     const embed = new EmbedBuilder()
-        .setColor(color)
-        .setURL(data.originalUrl)
-        .setFooter({ text: serviceName });
+        .setColor(isInstagram ? 0xE1306C : 0x1877F2)
+        .setURL(originalUrl)
+        .setFooter({ text: service })
+        .setAuthor({ name: limitText(owner, 256), url: originalUrl, iconURL: profilePicUrl || undefined });
 
-    if (ownerLine) {
-        embed.setAuthor({
-            name: limitText(ownerLine, 256),
-            url: data.originalUrl,
-            ...(data.profilePicUrl
-                ? { iconURL: data.profilePicUrl }
-                : {})
-        });
-    }
-
-    if (description) {
-        embed.setDescription(description);
-    }
-
-    if (data.imageUrl) {
-        embed.setImage(data.imageUrl);
-    }
-
-    if (data.takenAt) {
-        const timestamp = Number(data.takenAt);
-
-        if (Number.isFinite(timestamp)) {
-            embed.setTimestamp(
-                new Date(
-                    timestamp > 1000000000000
-                        ? timestamp
-                        : timestamp * 1000
-                )
-            );
-        }
-    }
-
+    if (description) embed.setDescription(description);
+    if (imageUrl) embed.setImage(imageUrl);
+    if (Number(takenAt) > 0) embed.setTimestamp(Number(takenAt) > 1e12 ? Number(takenAt) : takenAt * 1000);
     return embed;
 }
 
-// ============================================================================
-// VIRUS / SPAM DETECTION
-// เงื่อนไข: สมาชิกส่งข้อความที่มี @everyone และมีไฟล์รูปภาพแนบครบ 4 ข้อความ
-// ภายใน 90 วินาที -> Timeout 10 นาทีและส่ง Log ให้แอดมินเลือกการจัดการ
-// ============================================================================
+// ===== MESSAGE DELETE LOG =====
+const auditCounts = new Map();
 
-function hasEveryoneText(message) {
-    return Boolean(
-        message.mentions?.everyone ||
-        String(message.content || '').includes('@everyone')
-    );
-}
-
-function isImageAttachment(attachment) {
-    const contentType =
-        String(attachment.contentType || '').toLowerCase();
-
-    const nameAndUrl =
-        `${attachment.name || ''} ${attachment.url || ''}`;
-
-    return contentType.startsWith('image/') ||
-        /\.(png|jpe?g|jfif|gif|webp|bmp|avif|tiff?)(?:[?#\s]|$)/i.test(nameAndUrl);
-}
-
-// ===== VIRUS ACTION BUTTONS =====
-function createVirusButtons(guildId, targetId, disabled = false) {
-    return new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-            .setCustomId(`virus:kickclear:${guildId}:${targetId}`)
-            .setLabel('Kick and Clear')
-            .setStyle(ButtonStyle.Danger)
-            .setDisabled(disabled),
-
-        new ButtonBuilder()
-            .setCustomId(`virus:clear:${guildId}:${targetId}`)
-            .setLabel('Clear')
-            .setStyle(ButtonStyle.Primary)
-            .setDisabled(disabled),
-
-        new ButtonBuilder()
-            .setCustomId(`virus:nothing:${guildId}:${targetId}`)
-            .setLabel('Nothing')
-            .setStyle(ButtonStyle.Secondary)
-            .setDisabled(disabled)
-    );
-}
-
-// ===== VIRUS DETECTION HANDLER =====
-async function handleVirusMessage(message) {
-    if (
-        !message.guild ||
-        !message.member ||
-        message.author.bot
-    ) {
-        return false;
+// Discord รวมการลบซ้ำ ๆ ไว้ใน Audit Log รายการเดิมแล้วเพิ่มแค่ count จึงต้องดู count ด้วย
+async function findDeleter(message) {
+    if (!message.author) return null;
+    try {
+        const { entries } = await message.guild.fetchAuditLogs({ limit: 5, type: AuditLogEvent.MessageDelete });
+        let executorId = null;
+        for (const entry of entries.values()) {
+            const count = entry.extra?.count ?? 1;
+            const grew = count > (auditCounts.get(entry.id) ?? count);
+            auditCounts.set(entry.id, count);
+            if (
+                entry.targetId === message.author.id &&
+                entry.extra?.channel?.id === message.channelId &&
+                (grew || Date.now() - entry.createdTimestamp < 8000)
+            ) executorId ??= entry.executorId;
+        }
+        return executorId;
+    } catch {
+        console.log('บอทอ่าน Audit Log ไม่ได้ หรือไม่มีสิทธิ์');
+        return null;
     }
+}
 
-    const hasImage =
-        [...message.attachments.values()].some(isImageAttachment);
+async function logDeletion(message, { executorId, moderatorId } = {}) {
+    const logChannel = message.guild && await getLogChannel(message.guild);
+    if (!logChannel) return false;
 
-    if (!hasEveryoneText(message) || !hasImage) {
-        return false;
+    const author = message.author ? `<@${message.author.id}>` : 'ไม่ทราบผู้ใช้';
+    executorId ??= await findDeleter(message);
+
+    let executor = message.author ? `${author} ลบเอง` : 'ไม่ทราบ';
+    if (executorId) executor = `<@${executorId}>`;
+    if (moderatorId) executor += ` (บอทดำเนินการตามคำสั่งของ <@${moderatorId}>)`;
+
+    const text = [
+        `🗑️ ${dateFormat.format()} | ลบข้อความของ ${author}`,
+        `คนลบ: ${executor} | ช่อง: <#${message.channelId}>`,
+        `เนื้อหา: ${limitText(message.content, 1000) || '[ไม่มีข้อความหรือ Discord ไม่ได้ส่งเนื้อหามาให้]'}`,
+        `ลิงก์ข้อความเดิม: https://discord.com/channels/${message.guild.id}/${message.channelId}/${message.id}`
+    ].join('\n');
+    const files = message.attachments?.map(a => `${a.name || 'ไฟล์แนบ'}: ${a.url}`).join('\n');
+
+    // รวมเป็นข้อความเดียวถ้าไม่เกินลิมิต จะได้ยิง API น้อยลง
+    const combined = files ? `${text}\n${files}` : text;
+    let ok = true;
+    for (const part of combined.length <= 1900 ? [combined] : [text, limitText(files, 1900)]) {
+        ok = Boolean(await send(logChannel, part)) && ok;
     }
+    return ok;
+}
+
+// ===== SPAM DETECTION =====
+const spamHits = new Map();
+const spamMutedUntil = new Map();
+
+const hasEveryone = message => Boolean(message.mentions?.everyone || message.content?.includes('@everyone'));
+const isImage = file => /^image\//i.test(file.contentType ?? '') ||
+    /\.(png|jpe?g|jfif|gif|webp|bmp|avif|tiff?)(?:[?#\s]|$)/i.test(`${file.name} ${file.url}`);
+
+function spamButtons(guildId, targetId, disabled = false) {
+    const buttons = [
+        ['kickclear', 'Kick and Clear', ButtonStyle.Danger],
+        ['clear', 'Clear', ButtonStyle.Primary],
+        ['nothing', 'Nothing', ButtonStyle.Secondary]
+    ].map(([action, label, style]) => new ButtonBuilder()
+        .setCustomId(`virus:${action}:${guildId}:${targetId}`)
+        .setLabel(label)
+        .setStyle(style)
+        .setDisabled(disabled));
+    return new ActionRowBuilder().addComponents(buttons);
+}
+
+async function handleSpam(message) {
+    const { guild, member, author } = message;
+    if (!guild || !member || !hasEveryone(message) || !message.attachments.some(isImage)) return false;
 
     const now = Date.now();
-    const key = `${message.guild.id}:${message.author.id}`;
+    const key = `${guild.id}:${author.id}`;
+    if (spamMutedUntil.get(key) > now) return true;
 
-    const handledUntil = virusHandledUntil.get(key) || 0;
+    const hits = (spamHits.get(key) ?? []).filter(hit => now - hit.time <= SPAM_WINDOW_MS);
+    hits.push({ time: now, url: message.url });
+    spamHits.set(key, hits);
+    if (hits.length < SPAM_THRESHOLD) return false;
 
-    if (
-        handledUntil > now ||
-        virusProcessing.has(key)
-    ) {
-        return true;
-    }
+    // ตั้งก่อน await เพื่อกันแจ้งเตือนซ้ำจากข้อความที่เข้ามาพร้อมกัน
+    spamMutedUntil.set(key, now + SPAM_TIMEOUT_MS);
 
-    const recent = (virusMessageWindows.get(key) || [])
-        .filter(item => now - item.timestamp <= VIRUS_WINDOW_MS);
-
-    recent.push({
-        timestamp: now,
-        url: message.url
-    });
-
-    virusMessageWindows.set(key, recent);
-
-    if (recent.length < VIRUS_THRESHOLD) {
-        return false;
-    }
-
-    virusProcessing.add(key);
-
-    let timeoutSucceeded = false;
-    let timeoutStatus = '';
-
+    let status = '✅ Timeout สำเร็จ 10 นาที';
     try {
-        if (!message.member.moderatable) {
-            throw new Error(
-                'บอทไม่มีสิทธิ์ Timeout สมาชิกคนนี้ โปรดตรวจสอบสิทธิ์และลำดับยศของบอท'
-            );
+        if (!member.moderatable) {
+            throw new Error('บอทไม่มีสิทธิ์ Timeout สมาชิกคนนี้ โปรดตรวจสอบสิทธิ์และลำดับยศของบอท');
         }
-
-        await message.member.timeout(
-            VIRUS_TIMEOUT_MS,
-            'ตรวจพบข้อความที่มี @everyone และรูปภาพอย่างน้อย 4 ครั้งภายใน 90 วินาที'
-        );
-
-        timeoutSucceeded = true;
-        timeoutStatus = '✅ Timeout สำเร็จ 10 นาที';
+        await member.timeout(SPAM_TIMEOUT_MS, 'ตรวจพบข้อความที่มี @everyone และรูปภาพอย่างน้อย 4 ครั้งภายใน 90 วินาที');
+        spamHits.delete(key);
     } catch (error) {
-        timeoutStatus = `❌ Timeout ไม่สำเร็จ: ${error.message}`;
+        status = `❌ Timeout ไม่สำเร็จ: ${error.message}`;
+        spamMutedUntil.set(key, now + 30_000); // ลองตรวจใหม่ได้หลัง 30 วินาที
         console.error('Virus Timeout Error:', error);
     }
 
-    // ถ้า Timeout สำเร็จ จะไม่แจ้งเหตุซ้ำในช่วง 10 นาที
-    // ถ้า Timeout ล้มเหลว จะอนุญาตให้ลองตรวจใหม่หลัง 30 วินาที
-    virusHandledUntil.set(
-        key,
-        now + (timeoutSucceeded ? VIRUS_TIMEOUT_MS : 30 * 1000)
-    );
+    const logChannel = await getLogChannel(guild);
+    if (!logChannel) {
+        console.error('Virus Log: ไม่พบห้อง Log หรือบอทส่งข้อความในห้อง Log ไม่ได้');
+        return true;
+    }
 
-    virusProcessing.delete(key);
-
-    const evidence = recent
-        .slice(-4)
-        .map((item, index) => `${index + 1}. ${item.url}`)
-        .join('\n');
-
-    const timeText = getThaiDateTime(now);
-
-    const memberName = limitText(
-        message.member.displayName || message.author.tag,
-        100
-    );
-
-    const logContent = [
+    const content = [
         '🚨 **ตรวจพบข้อความเข้าข่ายสแปม @everyone**',
         '',
-        `สมาชิก: ${memberName} (${message.author.tag})`,
-        `User ID: ${message.author.id}`,
-        `จำนวน: ${recent.length} ข้อความภายใน 90 วินาที`,
-        `เวลาตรวจพบ: ${timeText} น.`,
-        `ผลการ Timeout: ${timeoutStatus}`,
+        `สมาชิก: ${limitText(member.displayName || author.tag, 100)} (${author.tag})`,
+        `User ID: ${author.id}`,
+        `จำนวน: ${hits.length} ข้อความภายใน 90 วินาที`,
+        `เวลาตรวจพบ: ${dateTimeFormat.format(now)} น.`,
+        `ผลการ Timeout: ${status}`,
         '',
         `ข้อความที่ทำให้ถึงเกณฑ์: ${message.url}`,
         '',
         '**หลักฐาน 4 ข้อความล่าสุดที่เข้าเงื่อนไข**',
-        evidence,
+        ...hits.slice(-4).map((hit, i) => `${i + 1}. ${hit.url}`),
         '',
         '🛡️ **แอดมินต้องการจัดการสมาชิกคนนี้อย่างไร?**',
         '**Kick and Clear** = ลบข้อความ @everyone ย้อนหลัง 1 ชั่วโมง แล้วเตะสมาชิก',
@@ -1392,993 +525,307 @@ async function handleVirusMessage(message) {
         'ข้อความที่บอทลบจะถูกบันทึกด้วยระบบ Message Delete Log รูปแบบเดียวกับการลบข้อความทั่วไป โดยระบุว่าบอทลบตามคำสั่งของแอดมิน'
     ].join('\n');
 
-    const logChannel = await getLogChannel(message.guild);
-
-    if (!logChannel) {
-        console.error(
-            'Virus Log: ไม่พบห้อง Log หรือบอทส่งข้อความในห้อง Log ไม่ได้'
-        );
-
-        return true;
-    }
-
-    try {
-        await logChannel.send({
-            content: limitText(logContent, 1900),
-            components: [
-                createVirusButtons(
-                    message.guild.id,
-                    message.author.id
-                )
-            ],
-            allowedMentions: { parse: [] }
-        });
-    } catch (error) {
-        console.error('ส่ง Virus Log ไม่สำเร็จ:', error);
-    }
-
+    await logChannel.send({ ...silent(limitText(content, 1900)), components: [spamButtons(guild.id, author.id)] })
+        .catch(error => console.error('ส่ง Virus Log ไม่สำเร็จ:', error));
     return true;
 }
 
-// ===== PERMISSION CHECK FOR CLEAR =====
-function canSearchAndDeleteInChannel(channel, botMember) {
-    if (
-        !channel?.isTextBased?.() ||
-        typeof channel.messages?.fetch !== 'function'
-    ) {
-        return false;
-    }
-
-    try {
-        const permissions = channel.permissionsFor(botMember);
-
-        return Boolean(
-            permissions?.has([
-                PermissionFlagsBits.ViewChannel,
-                PermissionFlagsBits.ReadMessageHistory,
-                PermissionFlagsBits.ManageMessages
-            ])
-        );
-    } catch {
-        return false;
-    }
-}
-
-// ===== PREVENT DUPLICATE DELETE LOGS =====
-function markVirusDeletion(messageId) {
-    const expiry = Date.now() + 60 * 1000;
-
-    virusDeletedMessageIds.set(messageId, expiry);
-
-    const timer = setTimeout(() => {
-        if (virusDeletedMessageIds.get(messageId) === expiry) {
-            virusDeletedMessageIds.delete(messageId);
-        }
-    }, 61 * 1000);
-
-    timer.unref?.();
-}
-
-function consumeVirusDeletionMark(messageId) {
-    const expiry = virusDeletedMessageIds.get(messageId);
-
-    if (!expiry) return false;
-
-    virusDeletedMessageIds.delete(messageId);
-
-    return expiry >= Date.now();
-}
-
-// ===== STANDARD MESSAGE DELETE LOG =====
-// ใช้รูปแบบเดียวกับระบบ Log การลบข้อความทั่วไป
-// หากระบบ Clear เป็นผู้ลบ จะระบุบอทและแอดมินผู้กดคำสั่งให้ชัดเจน
-async function sendMessageDeletionLog(inputMessage, options = {}) {
-    let message = inputMessage;
-
-    if (message?.partial) {
-        message = await message.fetch().catch(() => message);
-    }
-
-    if (!message?.guild || !message.channel) {
-        return false;
-    }
-
-    const logChannel =
-        options.logChannel ||
-        await getLogChannel(message.guild);
-
-    if (!logChannel) {
-        return false;
-    }
-
-    const dateStr = getDateStr();
-
-    const authorTag = message.author
-        ? `<@${message.author.id}>`
-        : 'ไม่ทราบผู้ใช้';
-
-    let executorTag = `${authorTag} ลบเอง`;
-
-    if (options.executorId) {
-        executorTag = `<@${options.executorId}>`;
-
-        if (options.moderatorId) {
-            executorTag +=
-                ` (บอทดำเนินการตามคำสั่งของ <@${options.moderatorId}>)`;
-        }
-    } else {
-        try {
-            const fetchedLogs = await message.guild.fetchAuditLogs({
-                limit: 5,
-                type: AuditLogEvent.MessageDelete
-            });
-
-            const deletionLog = fetchedLogs.entries.find(entry => {
-                const sameTarget =
-                    message.author &&
-                    entry.target?.id === message.author.id;
-
-                const recent =
-                    entry.createdTimestamp > Date.now() - 8000;
-
-                const sameChannel =
-                    entry.extra?.channel?.id === message.channel.id;
-
-                return sameTarget && recent && sameChannel;
-            });
-
-            if (deletionLog?.executor) {
-                executorTag = `<@${deletionLog.executor.id}>`;
-            }
-        } catch {
-            console.log(
-                'บอทอ่าน Audit Log ไม่ได้ หรือไม่มีสิทธิ์'
-            );
-        }
-    }
-
-    let contentLog =
-        `🗑️ ${dateStr} | ลบข้อความของ ${authorTag}\n` +
-        `คนลบ: ${executorTag} | ช่อง: <#${message.channel.id}>`;
-
-    if (message.content) {
-        contentLog += `\nเนื้อหา: ${limitText(message.content, 1000)}`;
-    } else {
-        contentLog +=
-            '\nเนื้อหา: [ไม่มีข้อความหรือ Discord ไม่ได้ส่งเนื้อหามาให้]';
-    }
-
-    contentLog +=
-        `\nลิงก์ข้อความเดิม: https://discord.com/channels/${message.guild.id}/${message.channel.id}/${message.id}`;
-
-    try {
-        await logChannel.send({
-            content: limitText(contentLog, 1900),
-            allowedMentions: { parse: [] }
-        });
-
-        if (message.attachments?.size > 0) {
-            const attachmentUrls = [
-                ...message.attachments.values()
-            ].map(attachment =>
-                `${attachment.name || 'ไฟล์แนบ'}: ${attachment.url}`
-            );
-
-            await logChannel.send({
-                content: limitText(attachmentUrls.join('\n'), 1900),
-                allowedMentions: { parse: [] }
-            });
-        }
-
-        return true;
-    } catch (error) {
-        console.error(
-            `ส่ง Message Delete Log ของข้อความ ${message.id} ไม่สำเร็จ:`,
-            error
-        );
-
-        return false;
-    }
-}
-
 // ===== CLEAR @EVERYONE MESSAGES FROM THE LAST HOUR =====
-async function deleteEveryoneMessagesLastHour(
-    guild,
-    targetId,
-    moderatorId
-) {
-    const cutoff = Date.now() - VIRUS_DELETE_LOOKBACK_MS;
+const skipDeleteLog = new Set(); // ข้อความที่ Clear ลบเอง จะ Log จาก clearEveryone
 
-    const botMember =
-        guild.members.me || await guild.members.fetchMe();
-
-    const channels = new Map();
-
-    // โหลดห้องที่บอทเข้าถึงได้
-    const fetchedChannels =
-        await guild.channels.fetch().catch(() => null);
-
-    const channelCollection =
-        fetchedChannels || guild.channels.cache;
-
-    for (const channel of channelCollection.values()) {
-        if (canSearchAndDeleteInChannel(channel, botMember)) {
-            channels.set(channel.id, channel);
-        }
-    }
-
-    // เพิ่ม Active Threads
-    try {
-        const activeThreads =
-            await guild.channels.fetchActiveThreads();
-
-        for (const thread of activeThreads.threads.values()) {
-            if (canSearchAndDeleteInChannel(thread, botMember)) {
-                channels.set(thread.id, thread);
-            }
-        }
-    } catch (error) {
-        console.warn(
-            'ดึง Active Threads ไม่สำเร็จ:',
-            error.message
-        );
-    }
-
-    // พยายามเพิ่ม Archived Threads ที่บอทเข้าถึงได้
-    for (const parent of channelCollection.values()) {
-        if (!parent?.threads?.fetchArchived) continue;
-
-        for (const type of ['public', 'private']) {
-            try {
-                const archived =
-                    await parent.threads.fetchArchived({
-                        type,
-                        fetchAll: true
-                    });
-
-                for (const thread of archived.threads.values()) {
-                    if (canSearchAndDeleteInChannel(thread, botMember)) {
-                        channels.set(thread.id, thread);
-                    }
-                }
-            } catch (error) {
-                console.log(
-                    `ข้าม Archived Threads (${type}) ในห้อง ${parent.id}: ${error.message}`
-                );
-            }
-        }
-    }
-
-    const matchedMessages = new Map();
-
-    let checkedMessages = 0;
-    let readFailures = 0;
-
-    // ค้นหาประวัติในแต่ละห้องทีละ 100 ข้อความ
-    // หยุดเมื่อถึงขอบเขต 1 ชั่วโมงย้อนหลัง
-    for (const channel of channels.values()) {
-        let before;
-
-        while (true) {
-            let batch;
-
-            try {
-                batch = await channel.messages.fetch({
-                    limit: 100,
-                    ...(before ? { before } : {})
-                });
-            } catch (error) {
-                readFailures++;
-
-                console.warn(
-                    `อ่านประวัติห้อง ${channel.id} ไม่สำเร็จ:`,
-                    error.message
-                );
-
-                break;
-            }
-
-            if (batch.size === 0) break;
-
-            checkedMessages += batch.size;
-
-            let oldest = null;
-
-            for (const msg of batch.values()) {
-                if (
-                    !oldest ||
-                    msg.createdTimestamp < oldest.createdTimestamp
-                ) {
-                    oldest = msg;
-                }
-
-                // ต้องเป็นข้อความของสมาชิกเป้าหมาย
-                // และมี @everyone เท่านั้น
-                // ไม่จำเป็นต้องมีรูปภาพในขั้นตอน Clear ย้อนหลัง
-                if (
-                    msg.createdTimestamp >= cutoff &&
-                    msg.author?.id === targetId &&
-                    hasEveryoneText(msg)
-                ) {
-                    matchedMessages.set(msg.id, msg);
-                }
-            }
-
-            if (
-                !oldest ||
-                oldest.createdTimestamp <= cutoff ||
-                batch.size < 100
-            ) {
-                break;
-            }
-
-            before = oldest.id;
-        }
-    }
-
+async function clearEveryone(guild, targetId, moderatorId) {
     const logChannel = await getLogChannel(guild);
-
     if (!logChannel) {
-        throw new Error(
-            'ไม่พบห้อง Log หรือบอทไม่มีสิทธิ์ส่งข้อความในห้อง Log จึงหยุดการลบ'
-        );
+        throw new Error('ไม่พบห้อง Log หรือบอทไม่มีสิทธิ์ส่งข้อความในห้อง Log จึงหยุดการลบ');
     }
 
-    let deleted = 0;
-    let deleteFailures = 0;
-    let logFailures = 0;
+    const cutoff = Date.now() - LOOKBACK_MS;
+    const me = guild.members.me ?? await guild.members.fetchMe();
 
-    for (const msg of matchedMessages.values()) {
-        if (!msg.deletable) {
-            deleteFailures++;
+    // cache มีทุกห้องและเธรดที่เปิดอยู่แล้ว เติมเฉพาะเธรดที่เก็บถาวร
+    const channels = new Map(guild.channels.cache);
+    await Promise.all([...guild.channels.cache.values()]
+        .filter(channel => channel.threads?.fetchArchived)
+        .flatMap(parent => (parent.type === ChannelType.GuildText ? ['public', 'private'] : ['public'])
+            .map(type => parent.threads.fetchArchived({ type, fetchAll: true, limit: 100 })
+                .then(({ threads }) => threads.forEach(thread => channels.set(thread.id, thread)))
+                .catch(error => console.log(`ข้าม Archived Threads (${type}) ในห้อง ${parent.id}: ${error.message}`)))));
 
-            await logChannel.send({
-                content:
-                    `⚠️ ลบข้อความไม่ได้: ${msg.url}\n` +
-                    'สาเหตุ: บอทไม่มีสิทธิ์ลบข้อความนี้',
-                allowedMentions: { parse: [] }
-            }).catch(console.error);
+    // ข้ามห้องที่ข้อความล่าสุดเก่ากว่า 1 ชั่วโมง โดยไม่ต้องเรียก API
+    const targets = [...channels.values()].filter(channel =>
+        channel.isTextBased() &&
+        channel.messages &&
+        (!channel.lastMessageId || SnowflakeUtil.timestampFrom(channel.lastMessageId) >= cutoff) &&
+        channel.permissionsFor(me)?.has(CLEAR_PERMISSIONS));
 
-            continue;
-        }
+    const stats = { channels: targets.length, checked: 0, found: 0, deleted: 0, deleteFailures: 0, logFailures: 0, readFailures: 0 };
+    const removed = [];
+    const fail = (message, reason) => {
+        stats.deleteFailures++;
+        skipDeleteLog.delete(message.id);
+        return send(logChannel, `⚠️ ลบข้อความไม่สำเร็จ: ${message.url}\nสาเหตุ: ${limitText(reason, 300)}`);
+    };
 
+    // ค้นหาและลบทุกห้องพร้อมกัน (discord.js จัดคิว rate limit ให้เอง)
+    await Promise.all(targets.map(async channel => {
+        const found = [];
         try {
-            // ตั้งเครื่องหมายก่อนลบ เพื่อป้องกัน Gateway Event
-            // บันทึกซ้ำกับ Log ที่เราจะส่งหลังลบสำเร็จ
-            markVirusDeletion(msg.id);
-
-            await msg.delete();
-
-            deleted++;
-
-            // ใช้รูปแบบ Message Delete Log ปกติ
-            // โดยระบุว่าบอทลบตามคำสั่งของแอดมินคนใด
-            const logged = await sendMessageDeletionLog(msg, {
-                logChannel,
-                executorId: client.user?.id,
-                moderatorId
-            });
-
-            if (!logged) {
-                logFailures++;
+            let before;
+            while (true) {
+                const batch = await channel.messages.fetch({ limit: 100, before, cache: false });
+                stats.checked += batch.size;
+                found.push(...batch.filter(m =>
+                    m.createdTimestamp >= cutoff && m.author?.id === targetId && hasEveryone(m)).values());
+                if (batch.size < 100 || batch.last().createdTimestamp <= cutoff) break;
+                before = batch.last().id;
             }
         } catch (error) {
-            virusDeletedMessageIds.delete(msg.id);
-            deleteFailures++;
-
-            console.warn(
-                `ลบข้อความ ${msg.id} ไม่สำเร็จ:`,
-                error.message
-            );
-
-            await logChannel.send({
-                content:
-                    `⚠️ ลบข้อความไม่สำเร็จ: ${msg.url}\n` +
-                    `สาเหตุ: ${limitText(error.message, 300)}`,
-                allowedMentions: { parse: [] }
-            }).catch(console.error);
+            stats.readFailures++;
+            console.warn(`อ่านประวัติห้อง ${channel.id} ไม่สำเร็จ:`, error.message);
         }
-    }
 
-    return {
-        channels: channels.size,
-        checked: checkedMessages,
-        found: matchedMessages.size,
-        deleted,
-        deleteFailures,
-        logFailures,
-        readFailures
-    };
+        stats.found += found.length;
+        const deletable = [];
+        for (const m of found) {
+            if (m.deletable) deletable.push(m);
+            else await fail(m, 'บอทไม่มีสิทธิ์ลบข้อความนี้');
+        }
+
+        for (let i = 0; i < deletable.length; i += 100) {
+            const chunk = deletable.slice(i, i + 100);
+            for (const m of chunk) {
+                skipDeleteLog.add(m.id);
+                setTimeout(() => skipDeleteLog.delete(m.id), 60_000).unref();
+            }
+            try {
+                await channel.bulkDelete(chunk);
+                removed.push(...chunk);
+            } catch {
+                // ลบแบบกลุ่มไม่ได้ ให้ลองทีละข้อความ
+                for (const m of chunk) {
+                    await m.delete().then(() => removed.push(m), error => fail(m, error.message));
+                }
+            }
+        }
+    }));
+
+    // ลบสแปมให้หมดก่อนแล้วค่อยเขียน Log เพื่อไม่ให้ rate limit ของห้อง Log ถ่วงการลบ
+    stats.deleted = removed.length;
+    for (const m of removed) {
+        if (!await logDeletion(m, { executorId: client.user.id, moderatorId })) stats.logFailures++;
+    }
+    return stats;
+}
+
+async function kickMember(guild, targetId, adminTag) {
+    try {
+        const member = await guild.members.fetch(targetId).catch(() => null);
+        if (!member) return '⚠️ เตะไม่สำเร็จ: ไม่พบสมาชิกคนนี้ในเซิร์ฟเวอร์แล้ว';
+        if (!member.kickable) return '❌ เตะไม่สำเร็จ: บอทไม่มีสิทธิ์เตะสมาชิกคนนี้ หรือยศของบอทต่ำกว่า/เท่ากับสมาชิก';
+        await member.kick(`แอดมิน ${adminTag} เลือก Kick and Clear จากระบบตรวจจับสแปม @everyone`);
+        return `✅ เตะสมาชิก <@${targetId}> ออกจากเซิร์ฟเวอร์แล้ว`;
+    } catch (error) {
+        console.error('Virus Kick Error:', error);
+        return `❌ เตะไม่สำเร็จ: ${limitText(error.message, 250)}`;
+    }
 }
 
 // ===== VOICE LOG =====
-client.on('voiceStateUpdate', async (oldState, newState) => {
-    const logChannel = await getLogChannel(newState.guild);
+// [สถานะ, ไอคอนเปิด, ข้อความเปิด, ไอคอนปิด, ข้อความปิด, ต้องบอกชื่อห้อง]
+const VOICE_TOGGLES = [
+    ['selfMute', '🎙️', '**ปิดไมค์**', '🎙️', '**เปิดไมค์**'],
+    ['selfDeaf', '🔈', '**ปิดหูฟัง/ลำโพง**', '🔊', '**เปิดหูฟัง/ลำโพง**'],
+    ['selfVideo', '📹', 'เริ่ม **เปิดกล้อง**', '📹', '**ปิดกล้อง**', true],
+    ['streaming', '🛑', 'เริ่ม **สตรีมหน้าจอ**', '🛑', '**หยุดสตรีมหน้าจอ**', true]
+];
 
-    if (!logChannel) return;
-
-    const member = newState.member;
-
+client.on('voiceStateUpdate', async (before, after) => {
+    const { member } = after;
     if (!member || member.user.bot) return;
 
-    const dateStr = getDateStr();
-
-    const channelName =
-        newState.channel?.name ||
-        oldState.channel?.name ||
-        'ไม่ทราบห้อง';
-
+    const date = dateFormat.format();
+    const who = `<@${member.id}>`;
+    const room = after.channel?.name || before.channel?.name || 'ไม่ทราบห้อง';
     const lines = [];
 
-    if (!oldState.channelId && newState.channelId) {
-        lines.push(
-            `${dateStr} <@${member.id}> เข้า **${channelName}**`
-        );
-    } else if (oldState.channelId && !newState.channelId) {
-        lines.push(
-            `${dateStr} <@${member.id}> ออก **${channelName}**`
-        );
-    } else if (
-        oldState.channelId &&
-        newState.channelId &&
-        oldState.channelId !== newState.channelId
-    ) {
-        lines.push(
-            `${dateStr} <@${member.id}> ย้ายจาก **${oldState.channel.name}** ไป **${channelName}**`
-        );
+    if (!before.channelId && after.channelId) lines.push(`${date} ${who} เข้า **${room}**`);
+    else if (before.channelId && !after.channelId) lines.push(`${date} ${who} ออก **${room}**`);
+    else if (before.channelId !== after.channelId) {
+        lines.push(`${date} ${who} ย้ายจาก **${before.channel?.name ?? 'ไม่ทราบห้อง'}** ไป **${room}**`);
     }
 
-    if (!oldState.selfMute && newState.selfMute) {
-        lines.push(`${dateStr} 🎙️ <@${member.id}> **ปิดไมค์**`);
-    } else if (oldState.selfMute && !newState.selfMute) {
-        lines.push(`${dateStr} 🎙️ <@${member.id}> **เปิดไมค์**`);
+    for (const [key, onIcon, onText, offIcon, offText, showRoom] of VOICE_TOGGLES) {
+        if (Boolean(before[key]) === Boolean(after[key])) continue;
+        const [icon, text] = after[key] ? [onIcon, onText] : [offIcon, offText];
+        lines.push(`${date} ${icon} ${who} ${text}${showRoom ? ` ในห้อง **${room}**` : ''}`);
     }
 
-    if (!oldState.selfDeaf && newState.selfDeaf) {
-        lines.push(`${dateStr} 🔈 <@${member.id}> **ปิดหูฟัง/ลำโพง**`);
-    } else if (oldState.selfDeaf && !newState.selfDeaf) {
-        lines.push(`${dateStr} 🔊 <@${member.id}> **เปิดหูฟัง/ลำโพง**`);
-    }
-
-    if (!oldState.selfVideo && newState.selfVideo) {
-        lines.push(
-            `${dateStr} 📹 <@${member.id}> เริ่ม **เปิดกล้อง** ในห้อง **${channelName}**`
-        );
-    } else if (oldState.selfVideo && !newState.selfVideo) {
-        lines.push(
-            `${dateStr} 📹 <@${member.id}> **ปิดกล้อง** ในห้อง **${channelName}**`
-        );
-    }
-
-    if (!oldState.streaming && newState.streaming) {
-        lines.push(
-            `${dateStr} 🛑 <@${member.id}> เริ่ม **สตรีมหน้าจอ** ในห้อง **${channelName}**`
-        );
-    } else if (oldState.streaming && !newState.streaming) {
-        lines.push(
-            `${dateStr} 🛑 <@${member.id}> **หยุดสตรีมหน้าจอ** ในห้อง **${channelName}**`
-        );
-    }
-
-    for (const line of lines) {
-        await logChannel.send({
-            content: line,
-            allowedMentions: { parse: [] }
-        }).catch(console.error);
-    }
+    const logChannel = lines.length && await getLogChannel(after.guild);
+    if (logChannel) await send(logChannel, lines.join('\n'));
 });
 
-// ===== MESSAGE DELETE LOG =====
-client.on('messageDelete', async partialMessage => {
-    // ระบบ Clear จะส่ง Message Delete Log เองหลังลบสำเร็จ
-    // เพื่อบันทึกการลบของบอทให้เห็นชัดเจน โดยไม่ให้เกิด Log ซ้ำ
-    if (consumeVirusDeletionMark(partialMessage.id)) {
-        return;
-    }
+// ===== MESSAGE DELETE / EDIT LOG =====
+client.on('messageDelete', async message => {
+    if (!skipDeleteLog.delete(message.id)) await logDeletion(message);
+});
 
-    await sendMessageDeletionLog(partialMessage);
+client.on('messageUpdate', async (before, after) => {
+    if (!after.guild || after.partial || after.author.bot) return;
+
+    let oldText = before.content;
+    if (before.partial) {
+        // ข้อความเก่าไม่อยู่ใน cache (เช่น ส่งก่อนบอทรีสตาร์ต) Log เฉพาะเมื่อเพิ่งถูกแก้จริง
+        if (!(Date.now() - after.editedTimestamp < 60_000)) return;
+        oldText = '[ไม่ทราบ ข้อความเก่าไม่อยู่ในความจำของบอท]';
+    }
+    if ((oldText ?? '') === (after.content ?? '')) return;
+
+    const logChannel = await getLogChannel(after.guild);
+    if (!logChannel) return;
+
+    await send(logChannel, limitText(
+        `✏️ ${dateFormat.format()} | แก้ไขข้อความ\n` +
+        `ผู้ส่ง: <@${after.author.id}> | ช่อง: <#${after.channelId}>\n` +
+        `ก่อนแก้: "${limitText(oldText || '[ไม่มีข้อความ]', 700)}"\n` +
+        `หลังแก้: "${limitText(after.content || '[ไม่มีข้อความ]', 700)}"`,
+        1900
+    ));
 });
 
 // ===== MESSAGE CREATE =====
+const SOCIAL_REGEX = /https?:\/\/(?:(?:www\.)?(?:instagram\.com|facebook\.com|fb\.watch)|m\.facebook\.com)\/[^\s<]+/gi;
+const REPLIES = { 'นีวาลอร์': 'โฮกปิ๊บ!', Nivalor: 'GRRRR...' };
+
 client.on('messageCreate', async message => {
-    if (message.author.bot) return;
+    if (message.author.bot || await handleSpam(message)) return;
 
-    // ตรวจระบบสแปมก่อนระบบ Social Embed และคำตอบชื่อบอท
-    if (
-        message.guild &&
-        await handleVirusMessage(message)
-    ) {
-        return;
-    }
+    const reply = options => message.reply({ ...options, allowedMentions: { repliedUser: false } });
+    const urls = [...new Set(message.content.match(SOCIAL_REGEX)?.map(cleanUrl))].slice(0, 5);
 
-    const content = message.content || '';
-
-    const socialRegex =
-        /https?:\/\/(?:www\.)?(?:instagram\.com|facebook\.com|m\.facebook\.com|fb\.watch)\/[^\s<]+/gi;
-
-    const matches = content.match(socialRegex);
-
-    if (matches?.length) {
-        const uniqueUrls = [
-            ...new Set(matches.map(cleanUrl))
-        ].slice(0, 5);
-
-        const metadataList = await Promise.all(
-            uniqueUrls.map(fetchSocialMetadata)
-        );
-
-        const validMetadata = metadataList.filter(Boolean);
-
-        if (validMetadata.length > 0) {
-            const embeds = validMetadata
-                .map(buildSocialEmbed)
-                .slice(0, 10);
-
+    if (urls.length) {
+        const found = (await Promise.all(urls.map(getSocialData))).filter(Boolean);
+        if (found.length) {
             try {
-                await message.reply({
-                    embeds,
-                    allowedMentions: {
-                        repliedUser: false
-                    }
-                });
-
-                setTimeout(() => {
-                    message.suppressEmbeds(true).catch(error => {
-                        console.log(
-                            `ซ่อน Embed ต้นฉบับไม่ได้: ${error.message}`
-                        );
-                    });
-                }, 500);
+                await reply({ embeds: found.map(buildEmbed) });
+                // ซ่อน Embed เดิมเฉพาะเมื่อดึงข้อมูลได้ครบทุกลิงก์
+                if (found.length === urls.length) {
+                    setTimeout(() => message.suppressEmbeds(true)
+                        .catch(error => console.log(`ซ่อน Embed ต้นฉบับไม่ได้: ${error.message}`)), 500);
+                }
             } catch (error) {
-                console.log(
-                    `ส่ง Social Embed ไม่สำเร็จ: ${error.message}`
-                );
+                console.log(`ส่ง Social Embed ไม่สำเร็จ: ${error.message}`);
             }
-
             return;
         }
-
-        console.log(
-            `ไม่สามารถสร้าง Social Embed ได้: ${uniqueUrls.join(', ')}`
-        );
+        console.log(`ไม่สามารถสร้าง Social Embed ได้: ${urls.join(', ')}`);
     }
 
-    if (content === 'นีวาลอร์') {
-        await message.reply({
-            content: 'โฮกปิ๊บ!',
-            allowedMentions: {
-                repliedUser: false
-            }
-        }).catch(console.error);
-
-        return;
-    }
-
-    if (content === 'Nivalor') {
-        await message.reply({
-            content: 'GRRRR...',
-            allowedMentions: {
-                repliedUser: false
-            }
-        }).catch(console.error);
+    if (Object.hasOwn(REPLIES, message.content)) {
+        await reply({ content: REPLIES[message.content] }).catch(console.error);
     }
 });
 
-// ===== VIRUS LOG BUTTON HANDLER =====
+// ===== SPAM BUTTON HANDLER =====
+const busyLogs = new Set();
+
 client.on('interactionCreate', async interaction => {
     if (!interaction.isButton()) return;
 
-    const parts = interaction.customId.split(':');
+    const [prefix, action, guildId, targetId, extra] = interaction.customId.split(':');
+    if (prefix !== 'virus' || !targetId || extra !== undefined || !['kickclear', 'clear', 'nothing'].includes(action)) return;
 
-    if (parts[0] !== 'virus' || parts.length !== 4) {
-        return;
+    const deny = content => interaction.reply({ content, flags: MessageFlags.Ephemeral });
+    if (interaction.guildId !== guildId) return deny('❌ ปุ่มนี้ไม่ตรงกับเซิร์ฟเวอร์');
+    if (interaction.message.author.id !== client.user.id || interaction.channelId !== LOG_CHANNEL_ID) {
+        return deny('❌ ปุ่มนี้ใช้ได้เฉพาะข้อความแจ้งเตือนของบอทในห้อง Log');
     }
-
-    const [, action, guildId, targetId] = parts;
-
-    if (!['kickclear', 'clear', 'nothing'].includes(action)) {
-        return;
+    if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+        return deny('⛔ ปุ่มนี้ใช้ได้เฉพาะแอดมินที่มีสิทธิ์ Administrator');
     }
+    if (busyLogs.has(interaction.message.id)) return deny('รายการนี้กำลังดำเนินการหรือถูกจัดการไปแล้ว');
+    busyLogs.add(interaction.message.id);
 
-    if (
-        !interaction.inGuild() ||
-        interaction.guildId !== guildId
-    ) {
-        return interaction.reply({
-            content: '❌ ปุ่มนี้ไม่ตรงกับเซิร์ฟเวอร์',
-            ephemeral: true
-        });
-    }
-
-    if (
-        interaction.message.author?.id !== client.user?.id ||
-        interaction.channelId !== LOG_CHANNEL_ID
-    ) {
-        return interaction.reply({
-            content: '❌ ปุ่มนี้ใช้ได้เฉพาะข้อความแจ้งเตือนของบอทในห้อง Log',
-            ephemeral: true
-        });
-    }
-
-    if (
-        !interaction.memberPermissions?.has(
-            PermissionFlagsBits.Administrator
-        )
-    ) {
-        return interaction.reply({
-            content: '⛔ ปุ่มนี้ใช้ได้เฉพาะแอดมินที่มีสิทธิ์ Administrator',
-            ephemeral: true
-        });
-    }
-
-    if (virusActionLocks.has(interaction.message.id)) {
-        return interaction.reply({
-            content: 'รายการนี้กำลังดำเนินการหรือถูกจัดการไปแล้ว',
-            ephemeral: true
-        });
-    }
-
-    virusActionLocks.add(interaction.message.id);
-
-    const originalContent =
-        interaction.message.content || '🚨 Virus Log';
+    const original = interaction.message.content || '🚨 Virus Log';
+    // ตัดข้อความแจ้งเตือนเดิมแทน เพื่อให้ผลลัพธ์ไม่โดนตัดหาย
+    const update = (text, components = []) => interaction.editReply({
+        ...silent(`${limitText(original, 1948 - text.length)}\n\n${text}`),
+        components
+    });
 
     try {
         await interaction.deferUpdate();
 
-        // ===== NOTHING =====
         if (action === 'nothing') {
-            await interaction.editReply({
-                content:
-                    `${originalContent}\n\n` +
-                    '🟦 **แอดมินเลือก Nothing**\n' +
-                    'ไม่ได้เตะสมาชิกและไม่ได้ลบข้อความย้อนหลัง',
-                components: [],
-                allowedMentions: { parse: [] }
-            });
-
-            return;
+            return await update('🟦 **แอดมินเลือก Nothing**\nไม่ได้เตะสมาชิกและไม่ได้ลบข้อความย้อนหลัง');
         }
 
-        // ===== SHOW PENDING ACTION =====
-        const pendingAction = action === 'kickclear'
+        const kicking = action === 'kickclear';
+        const pending = kicking
             ? 'Kick and Clear: กำลังลบข้อความ @everyone ย้อนหลัง 1 ชั่วโมง และจะพยายามเตะสมาชิก'
             : 'Clear: กำลังลบข้อความ @everyone ย้อนหลัง 1 ชั่วโมง';
+        await update(`⏳ **${pending}...**`, [spamButtons(guildId, targetId, true)]);
 
-        await interaction.editReply({
-            content:
-                `${originalContent}\n\n` +
-                `⏳ **${pendingAction}...**`,
-            components: [
-                createVirusButtons(guildId, targetId, true)
-            ],
-            allowedMentions: { parse: [] }
-        });
-
-        // ===== CLEAR MESSAGES =====
-        let clearResult = null;
-        let clearError = null;
-
+        const lines = [
+            kicking ? '🛡️ **ผลการดำเนินการ: Kick and Clear**' : '🧹 **ผลการดำเนินการ: Clear**',
+            `สมาชิกเป้าหมาย: <@${targetId}>`
+        ];
         try {
-            clearResult = await deleteEveryoneMessagesLastHour(
-                interaction.guild,
-                targetId,
-                interaction.user.id
+            const result = await clearEveryone(interaction.guild, targetId, interaction.user.id);
+            lines.push(
+                `ห้องที่ค้นหา: ${result.channels} ห้อง`,
+                `ข้อความที่ตรวจสอบ: ${result.checked} ข้อความ`,
+                `ข้อความที่ตรงเงื่อนไข: ${result.found} ข้อความ`,
+                `ลบสำเร็จ: ${result.deleted} ข้อความ`,
+                `ลบไม่สำเร็จ: ${result.deleteFailures} ข้อความ`,
+                `ส่ง Message Delete Log ไม่สำเร็จ: ${result.logFailures} รายการ`,
+                `อ่านประวัติห้องไม่สำเร็จ: ${result.readFailures} ห้อง`
             );
         } catch (error) {
-            clearError = error;
             console.error('Virus Clear Error:', error);
+            lines.push('การค้นหา: ไม่สำเร็จ', `❌ สาเหตุที่ค้นหา/ลบไม่สำเร็จ: ${limitText(error.message, 300)}`);
         }
+        if (kicking) lines.push(await kickMember(interaction.guild, targetId, interaction.user.tag));
+        lines.push('หมายเหตุ: Log การลบข้อความจะบันทึกในรูปแบบเดียวกับการลบข้อความทั่วไป พร้อมระบุว่าบอทดำเนินการตามคำสั่งของแอดมิน');
 
-        // ===== KICK MEMBER IF REQUESTED =====
-        let kickStatus = '';
-
-        if (action === 'kickclear') {
-            try {
-                const targetMember =
-                    await interaction.guild.members
-                        .fetch(targetId)
-                        .catch(() => null);
-
-                if (!targetMember) {
-                    kickStatus =
-                        '⚠️ เตะไม่สำเร็จ: ไม่พบสมาชิกคนนี้ในเซิร์ฟเวอร์แล้ว';
-                } else if (!targetMember.kickable) {
-                    kickStatus =
-                        '❌ เตะไม่สำเร็จ: บอทไม่มีสิทธิ์เตะสมาชิกคนนี้ หรือยศของบอทต่ำกว่า/เท่ากับสมาชิก';
-                } else {
-                    await targetMember.kick(
-                        `แอดมิน ${interaction.user.tag} เลือก Kick and Clear จากระบบตรวจจับสแปม @everyone`
-                    );
-
-                    kickStatus =
-                        `✅ เตะสมาชิก <@${targetId}> ออกจากเซิร์ฟเวอร์แล้ว`;
-                }
-            } catch (error) {
-                kickStatus =
-                    `❌ เตะไม่สำเร็จ: ${limitText(error.message, 250)}`;
-
-                console.error('Virus Kick Error:', error);
-            }
-        }
-
-        // ===== BUILD RESULT =====
-        const resultLines = [
-            action === 'kickclear'
-                ? '🛡️ **ผลการดำเนินการ: Kick and Clear**'
-                : '🧹 **ผลการดำเนินการ: Clear**',
-
-            `สมาชิกเป้าหมาย: <@${targetId}>`,
-
-            clearResult
-                ? `ห้องที่ค้นหา: ${clearResult.channels} ห้อง`
-                : 'การค้นหา: ไม่สำเร็จ',
-
-            clearResult
-                ? `ข้อความที่ตรวจสอบ: ${clearResult.checked} ข้อความ`
-                : '',
-
-            clearResult
-                ? `ข้อความที่ตรงเงื่อนไข: ${clearResult.found} ข้อความ`
-                : '',
-
-            clearResult
-                ? `ลบสำเร็จ: ${clearResult.deleted} ข้อความ`
-                : '',
-
-            clearResult
-                ? `ลบไม่สำเร็จ: ${clearResult.deleteFailures} ข้อความ`
-                : '',
-
-            clearResult
-                ? `ส่ง Message Delete Log ไม่สำเร็จ: ${clearResult.logFailures} รายการ`
-                : '',
-
-            clearResult
-                ? `อ่านประวัติห้องไม่สำเร็จ: ${clearResult.readFailures} ห้อง`
-                : '',
-
-            clearError
-                ? `❌ สาเหตุที่ค้นหา/ลบไม่สำเร็จ: ${limitText(clearError.message, 300)}`
-                : '',
-
-            kickStatus,
-
-            '',
-
-            'หมายเหตุ: Log การลบข้อความจะบันทึกในรูปแบบเดียวกับการลบข้อความทั่วไป พร้อมระบุว่าบอทดำเนินการตามคำสั่งของแอดมิน'
-        ].filter(Boolean);
-
-        await interaction.editReply({
-            content: limitText(
-                `${originalContent}\n\n${resultLines.join('\n')}`,
-                1950
-            ),
-            components: [],
-            allowedMentions: { parse: [] }
-        });
+        await update(lines.join('\n'));
     } catch (error) {
         console.error('Virus Button Error:', error);
-
-        const errorText = limitText(
-            `${originalContent}\n\n❌ **ดำเนินการไม่สำเร็จ:** ${error.message}`,
-            1950
-        );
-
-        if (interaction.deferred || interaction.replied) {
-            await interaction.editReply({
-                content: errorText,
-                components: [],
-                allowedMentions: { parse: [] }
-            }).catch(console.error);
-        } else {
-            await interaction.reply({
-                content: `❌ ไม่สามารถดำเนินการได้: ${error.message}`,
-                ephemeral: true
-            }).catch(console.error);
-        }
+        const failed = `❌ **ดำเนินการไม่สำเร็จ:** ${limitText(error.message, 300)}`;
+        await (interaction.deferred ? update(failed) : deny(failed)).catch(console.error);
     } finally {
-        virusActionLocks.delete(interaction.message.id);
+        busyLogs.delete(interaction.message.id);
     }
-});
-
-// ===== MESSAGE UPDATE LOG =====
-client.on('messageUpdate', async (oldMessage, newMessage) => {
-    if (!newMessage.guild || newMessage.author?.bot) {
-        return;
-    }
-
-    let oldFull = oldMessage;
-    let newFull = newMessage;
-
-    if (oldFull.partial) {
-        oldFull = await oldFull.fetch().catch(() => oldFull);
-    }
-
-    if (newFull.partial) {
-        newFull = await newFull.fetch().catch(() => newFull);
-    }
-
-    if (!oldFull.content && !newFull.content) return;
-    if (oldFull.content === newFull.content) return;
-
-    const logChannel = await getLogChannel(newMessage.guild);
-
-    if (!logChannel) return;
-
-    const dateStr = getDateStr();
-
-    const authorTag = newMessage.author
-        ? `<@${newMessage.author.id}>`
-        : 'ไม่ทราบผู้ใช้';
-
-    const editLog =
-        `✏️ ${dateStr} | แก้ไขข้อความ\n` +
-        `ผู้ส่ง: ${authorTag} | ช่อง: <#${newMessage.channel.id}>\n` +
-        `ก่อนแก้: "${limitText(oldFull.content || '[ไม่มีข้อความ]', 700)}"\n` +
-        `หลังแก้: "${limitText(newFull.content || '[ไม่มีข้อความ]', 700)}"`;
-
-    await logChannel.send({
-        content: limitText(editLog, 1900),
-        allowedMentions: { parse: [] }
-    }).catch(console.error);
 });
 
 // ===== STATUS =====
-const statusList = [
-    {
-        name: 'custom',
-        type: ActivityType.Custom,
-        state: 'โฮกปิ๊บ!'
-    },
-    {
-        name: 'custom',
-        type: ActivityType.Custom,
-        state: 'ค่อกก!'
-    },
-    {
-        name: 'custom',
-        type: ActivityType.Custom,
-        state: 'โฮกกก!'
-    },
-    {
-        name: 'custom',
-        type: ActivityType.Custom,
-        state: 'ROAAR!'
-    },
-    {
-        name: 'custom',
-        type: ActivityType.Custom,
-        state: 'GRAAAAH!'
-    },
-    {
-        name: 'custom',
-        type: ActivityType.Custom,
-        state: 'GARRR!'
-    },
-    {
-        name: 'custom',
-        type: ActivityType.Custom,
-        state: 'กรือออ...'
-    },
-    {
-        name: 'custom',
-        type: ActivityType.Custom,
-        state: 'GRRRR...'
-    }
-];
+const STATUSES = ['โฮกปิ๊บ!', 'ค่อกก!', 'โฮกกก!', 'ROAAR!', 'GRAAAAH!', 'GARRR!', 'กรือออ...', 'GRRRR...'];
 
 function setRandomStatus() {
-    if (!client.user) return;
-
-    const randomStatus =
-        statusList[Math.floor(Math.random() * statusList.length)];
-
-    client.user.setPresence({
-        activities: [randomStatus]
-    });
+    const state = STATUSES[Math.floor(Math.random() * STATUSES.length)];
+    client.user.setPresence({ activities: [{ name: 'custom', type: ActivityType.Custom, state }] });
 }
 
-// ===== DISCORD LOGGING =====
-client.on('error', error =>
-    console.error('❌ Discord Client Error:', error)
-);
-
-client.on('warn', warning =>
-    console.warn('⚠️ Discord Warning:', warning)
-);
-
-client.on('shardError', (error, shardId) =>
-    console.error(
-        `❌ Discord Shard ${shardId} Error:`,
-        error
-    )
-);
-
-// ===== READY =====
-client.once('ready', () => {
-    console.log(
-        `✅ บอท ${client.user.tag} ออนไลน์ (Render)`
-    );
-
+client.once('clientReady', () => {
+    console.log(`✅ บอท ${client.user.tag} ออนไลน์ (Render)`);
     setRandomStatus();
-
-    setInterval(
-        setRandomStatus,
-        17 * 24 * 60 * 60 * 1000
-    );
+    setInterval(setRandomStatus, 17 * 24 * 60 * 60 * 1000);
 });
 
-// ===== PROCESS ERROR =====
-process.on('unhandledRejection', error =>
-    console.error('❌ Unhandled Promise Rejection:', error)
-);
+// ===== ERRORS & LOGIN =====
+client.on('error', error => console.error('❌ Discord Client Error:', error));
+client.on('warn', warning => console.warn('⚠️ Discord Warning:', warning));
+client.on('shardError', (error, shardId) => console.error(`❌ Discord Shard ${shardId} Error:`, error));
+process.on('unhandledRejection', error => console.error('❌ Unhandled Promise Rejection:', error));
+process.on('uncaughtException', error => console.error('❌ Uncaught Exception:', error));
 
-process.on('uncaughtException', error =>
-    console.error('❌ Uncaught Exception:', error)
-);
-
-// ===== LOGIN & GATEWAY TEST =====
-if (!process.env.DISCORD_TOKEN) {
-    console.error(
-        '❌ ไม่พบ DISCORD_TOKEN ใน Render Environment Variables'
-    );
-
+if (!DISCORD_TOKEN) {
+    console.error('❌ ไม่พบ DISCORD_TOKEN ใน Render Environment Variables');
     process.exit(1);
 }
 
-async function testDiscordGateway() {
-    const controller = new AbortController();
-
-    const timeout = setTimeout(
-        () => controller.abort(),
-        15000
-    );
-
-    try {
-        const response = await fetch(
-            'https://discord.com/api/v10/gateway/bot',
-            {
-                headers: {
-                    Authorization: `Bot ${process.env.DISCORD_TOKEN}`
-                },
-                signal: controller.signal
-            }
-        );
-
-        const body = await response.text();
-
-        if (!response.ok) {
-            console.error(`❌ Discord ตอบกลับ: ${body}`);
-            return false;
-        }
-
-        return true;
-    } catch (error) {
-        console.error(
-            '❌ Discord Gateway Test Failed:',
-            error.message
-        );
-
-        return false;
-    } finally {
-        clearTimeout(timeout);
-    }
-}
-
-testDiscordGateway().then(success => {
-    if (success) {
-        console.log('🔄 กำลัง Login เข้า Discord...');
-
-        client.login(process.env.DISCORD_TOKEN).catch(error => {
-            console.error(
-                '❌ Login เข้า Discord ไม่สำเร็จ:',
-                error
-            );
-        });
-    } else {
-        console.error(
-            '❌ Gateway Test ไม่ผ่าน จึงยังไม่ Login'
-        );
-    }
+console.log('🔄 กำลัง Login เข้า Discord...');
+client.login(DISCORD_TOKEN).catch(error => {
+    // ออกจากโปรเซสให้ Render เปิดใหม่ (หน่วง 60 วินาที ไม่ให้ยิง Discord ถี่)
+    console.error('❌ Login เข้า Discord ไม่สำเร็จ จะรีสตาร์ตใน 60 วินาที:', error);
+    setTimeout(() => process.exit(1), 60_000);
 });
